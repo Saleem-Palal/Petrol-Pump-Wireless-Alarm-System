@@ -1,0 +1,24 @@
+{
+  "rules": {
+    "stations": {
+      "petrol-1": {
+        "alarm": {
+          ".read": "auth != null",
+          ".write": "auth != null && auth.token.email == 'device@petrol.local'"
+        },
+        "command": {
+          ".read": "auth != null && auth.token.email == 'device@petrol.local'",
+          ".write": "auth != null && auth.token.email != 'device@petrol.local'"
+        },
+        "heartbeat": {
+          ".read": "auth != null",
+          ".write": "auth != null && auth.token.email == 'device@petrol.local'"
+        },
+        "station": {
+          ".read": "auth != null",
+          ".write": "auth != null && auth.token.email == 'device@petrol.local'"
+        }
+      }
+    }
+  }
+}

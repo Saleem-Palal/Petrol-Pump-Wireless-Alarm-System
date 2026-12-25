@@ -1,0 +1,785 @@
+/*
+ * Petrol pump horn (ESP32 + DFPlayer Mini + TPA3116).
+ *
+ * Upload this same sketch to both speaker boards. Set SPEAKER_ID to 1
+ * for the first horn and 2 for the second. There is no local stop button.
+ * The horn plays for five minutes, or until the central board says the
+ * phone asked it to stop.
+ *
+ * Board: ESP32 Dev Module.
+ * Libraries: DFRobotDFPlayerMini and ESP32-audioI2S (Library Manager).
+ * Paste CENTRAL_MAC from the central board's serial monitor.
+ *
+ * Live voice uses the GPIO25 DAC. New tracks use a separate I2S DAC on
+ * GPIO26, GPIO27, and GPIO22 so the two outputs can be mixed into the
+ * amplifier. Do not tie those pins together.
+ *
+ * PACKET LAYOUT — keep this block identical in all three sketches.
+ */
+
+static const uint8_t ALARM_PROTOCOL_VERSION = 2;
+static const uint8_t MSG_ALARM_START = 1;
+static const uint8_t MSG_ALARM_STOP = 2;
+static const uint8_t MSG_ACK = 3;
+static const uint8_t MSG_SETTINGS = 4;
+static const uint8_t MSG_TEST = 5;
+static const uint8_t MSG_STATUS = 6;
+static const uint8_t MSG_UPDATE = 7;
+static const uint8_t MSG_SETTINGS_ACK = 8;
+static const uint8_t ESPNOW_CHANNEL = 1;
+static const uint32_t ALARM_TOKEN = 0xA5C3F17EUL;
+static const uint16_t ALARM_DURATION_SEC = 300;
+static const uint16_t LOW_CELL_MV = 3500;
+
+typedef struct __attribute__((packed)) {
+  uint8_t version;
+  uint8_t type;
+  uint8_t nodeId;
+  uint8_t reserved;
+  uint32_t token;
+  uint32_t seq;
+  uint16_t durationSec;
+  uint16_t millivolts;
+} AlarmPacket;
+
+static_assert(sizeof(AlarmPacket) == 16, "Alarm packet size drifted");
+
+// ---- Per-speaker settings. Change SPEAKER_ID before the second upload. ----
+static const uint8_t SPEAKER_ID = 1;
+static const char *CENTRAL_MAC = "FF:FF:FF:FF:FF:FF";
+static const char *WIFI_SSID = "STATION_WIFI";
+static const char *WIFI_PASSWORD = "CHANGE_ME";
+static const char *CENTRAL_HOST = "pump-alarm.local";
+static const char *UPDATE_MANIFEST_URL =
+    "https://github.com/placeholder/petrol-pump-alarm/releases/latest/download/manifest.json";
+static const char *FIRMWARE_VERSION = "1.0.0";
+static const uint8_t DF_VOLUME = 20;
+static const int DF_TRACK = 1;
+static const int DF_RX_PIN = 16;
+static const int DF_TX_PIN = 17;
+static const int AMP_MUTE_PIN = 5;
+static const int STATUS_LED_PIN = 2;
+static const int VOICE_DAC_PIN = 25;
+static const int I2S_BCLK_PIN = 26;
+static const int I2S_LRC_PIN = 27;
+static const int I2S_DOUT_PIN = 22;
+static const int SD_CS_PIN = 15;
+static const int SD_SCK_PIN = 18;
+static const int SD_MISO_PIN = 19;
+static const int SD_MOSI_PIN = 23;
+static const int VOICE_PORT = 4211;
+// TPA3116 plays when the shutdown pin is high. Set false if your module is inverted.
+static const bool AMP_ON_LEVEL_HIGH = true;
+
+#include <WiFi.h>
+#include <esp_now.h>
+#include <esp_wifi.h>
+#include <WiFiUdp.h>
+#include <HTTPClient.h>
+#include <HTTPUpdate.h>
+#include <SPI.h>
+#include <SD.h>
+#include <Audio.h>
+#include <DFRobotDFPlayerMini.h>
+
+DFRobotDFPlayerMini player;
+Audio extraAudio;
+WiFiUDP voiceSocket;
+uint8_t centralMac[6] = {0, 0, 0, 0, 0, 0};
+bool centralMacReady = false;
+bool playerReady = false;
+bool hornOn = false;
+bool testOnly = false;
+bool playbackWanted = false;
+bool sdReady = false;
+bool usingExtraTrack = false;
+bool radioReady = false;
+bool updateAsked = false;
+bool trackAsked = false;
+uint8_t askedTrackId = 0;
+uint8_t sirenTrack = DF_TRACK;
+uint8_t hornVolume = DF_VOLUME;
+uint32_t playingSeq = 0;
+uint32_t hornDeadlineMs = 0;
+uint32_t lastPlayerTryMs = 0;
+uint32_t voiceUntilMs = 0;
+uint32_t lastHelloMs = 0;
+
+static const int PACKET_QUEUE_LEN = 4;
+AlarmPacket packetQueue[PACKET_QUEUE_LEN];
+uint8_t packetHead = 0;
+uint8_t packetTail = 0;
+portMUX_TYPE packetMux = portMUX_INITIALIZER_UNLOCKED;
+
+/*
+ * Speaker 1 answers as node 11 and speaker 2 as node 12, so the central
+ * board can tell which horn confirmed the command.
+ */
+uint8_t speakerNodeId() {
+  return (uint8_t)(10 + SPEAKER_ID);
+}
+
+/*
+ * Lights the board LED while the horn is sounding, so someone at the pump
+ * can see the speaker accepted the alarm without opening the enclosure.
+ */
+void setStatusLed(bool on) {
+  digitalWrite(STATUS_LED_PIN, on ? HIGH : LOW);
+}
+
+/*
+ * Enables the 70W amplifier only while an alarm is playing. Leaving it in
+ * shutdown the rest of the time keeps the horn from hissing.
+ */
+void setHornPowered(bool on) {
+  bool pinHigh = AMP_ON_LEVEL_HIGH ? on : !on;
+  digitalWrite(AMP_MUTE_PIN, pinHigh ? HIGH : LOW);
+}
+
+/*
+ * Turns a MAC copied from the serial monitor into the six bytes ESP-NOW
+ * needs. The placeholder address is rejected so this horn does not answer
+ * the wrong coordinator.
+ */
+bool parseMac(const char *text, uint8_t out[6]) {
+  unsigned int byte0 = 0;
+  unsigned int byte1 = 0;
+  unsigned int byte2 = 0;
+  unsigned int byte3 = 0;
+  unsigned int byte4 = 0;
+  unsigned int byte5 = 0;
+  if (text == nullptr) {
+    return false;
+  }
+  int count = sscanf(text, "%x:%x:%x:%x:%x:%x", &byte0, &byte1, &byte2, &byte3, &byte4, &byte5);
+  if (count != 6) {
+    return false;
+  }
+  unsigned int bytes[6] = {byte0, byte1, byte2, byte3, byte4, byte5};
+  bool anySet = false;
+  for (int index = 0; index < 6; index++) {
+    if (bytes[index] > 255) {
+      return false;
+    }
+    out[index] = (uint8_t)bytes[index];
+    if (out[index] != 0x00 && out[index] != 0xFF) {
+      anySet = true;
+    }
+  }
+  return anySet;
+}
+
+/*
+ * Accepts only a packet from this station. A stranger's radio on the same
+ * channel must not be able to start or stop the horn.
+ */
+bool packetIsTrusted(const AlarmPacket *packet) {
+  bool knownVersion = packet->version == 1 || packet->version == ALARM_PROTOCOL_VERSION;
+  return knownVersion && packet->token == ALARM_TOKEN;
+}
+
+/*
+ * Holds a received command until the main loop can act on it. The radio
+ * callback must stay short, otherwise later button presses are dropped.
+ */
+void queuePacket(const uint8_t *data, int len) {
+  if (data == nullptr || (len != 16 && len != 14)) {
+    return;
+  }
+  AlarmPacket packet = {};
+  memcpy(&packet, data, (size_t)len);
+  portENTER_CRITICAL(&packetMux);
+  uint8_t next = (uint8_t)((packetHead + 1) % PACKET_QUEUE_LEN);
+  if (next != packetTail) {
+    packetQueue[packetHead] = packet;
+    packetHead = next;
+  }
+  portEXIT_CRITICAL(&packetMux);
+}
+
+#if defined(ESP_ARDUINO_VERSION_MAJOR) && ESP_ARDUINO_VERSION_MAJOR >= 3
+/*
+ * Receives a command on Arduino-ESP32 core 3. The core changed the callback
+ * shape; the packet itself is unchanged.
+ */
+void onEspNowRecv(const esp_now_recv_info_t *info, const uint8_t *data, int len) {
+  (void)info;
+  queuePacket(data, len);
+}
+#else
+/*
+ * Receives a command on Arduino-ESP32 core 2.
+ */
+void onEspNowRecv(const uint8_t *mac, const uint8_t *data, int len) {
+  (void)mac;
+  queuePacket(data, len);
+}
+#endif
+
+/*
+ * Tells the central board this horn heard the command. The central board
+ * retries until this reply arrives, so a missed reply is not a silent failure.
+ */
+void sendAck(uint32_t seq) {
+  if (!centralMacReady) {
+    return;
+  }
+  AlarmPacket ack = {};
+  ack.version = ALARM_PROTOCOL_VERSION;
+  ack.type = MSG_ACK;
+  ack.nodeId = speakerNodeId();
+  ack.reserved = 0;
+  ack.token = ALARM_TOKEN;
+  ack.seq = seq;
+  ack.durationSec = ALARM_DURATION_SEC;
+  esp_now_send(centralMac, (uint8_t *)&ack, sizeof(ack));
+}
+
+/*
+ * Starts the player when the memory card answers. The horn does not confirm
+ * the alarm until this works, so the central board keeps asking.
+ */
+bool tryStartPlayer() {
+  if (playerReady) {
+    return true;
+  }
+  if (lastPlayerTryMs != 0 && (millis() - lastPlayerTryMs) < 5000) {
+    return false;
+  }
+  lastPlayerTryMs = millis();
+  if (!player.begin(Serial2, true, true)) {
+    Serial.println("DFPlayer is not answering. Check power, the SD card, and the serial wires.");
+    return false;
+  }
+  player.volume(hornVolume);
+  player.stop();
+  playerReady = true;
+  Serial.println("DFPlayer ready.");
+  return true;
+}
+
+/*
+ * Stops the sound and parks the amplifier. The sequence number is kept so a
+ * late copy of the same command cannot start the horn again.
+ */
+void silenceHorn() {
+  hornOn = false;
+  testOnly = false;
+  playbackWanted = false;
+  usingExtraTrack = false;
+  if (playerReady) {
+    player.stop();
+  }
+  extraAudio.stopSong();
+  setHornPowered(false);
+  setStatusLed(false);
+}
+
+/*
+ * Plays the selected siren. Track 1 stays on the DFPlayer card. Later
+ * tracks play from this board's own card through the I2S DAC.
+ */
+void playCurrentTrack() {
+  setHornPowered(true);
+  setStatusLed(true);
+  usingExtraTrack = sirenTrack > 1 && sdReady;
+  if (usingExtraTrack) {
+    if (playerReady) {
+      player.stop();
+    }
+    char path[24];
+    snprintf(path, sizeof(path), "/track%d.mp3", sirenTrack);
+    extraAudio.setPinout(I2S_BCLK_PIN, I2S_LRC_PIN, I2S_DOUT_PIN);
+    extraAudio.setVolume((hornVolume * 21) / 30);
+    if (!extraAudio.connecttoFS(SD, path)) {
+      usingExtraTrack = false;
+      Serial.println("The extra track did not open. Using the original siren.");
+    } else {
+      playbackWanted = false;
+      return;
+    }
+  }
+  if (playerReady) {
+    player.volume(hornVolume);
+    player.loop(DF_TRACK);
+    playbackWanted = false;
+  } else {
+    playbackWanted = true;
+  }
+}
+
+/*
+ * Starts a five-minute alarm, or refreshes that window when a different
+ * button is pressed. Repeats of the same press do not add more time.
+ * The window is always five minutes. A bad duration in the packet is ignored
+ * so a glitch cannot run the horn for a second or for hours.
+ */
+void startHorn(const AlarmPacket *packet) {
+  if (packet->seq == playingSeq && !testOnly) {
+    if (hornOn && !playbackWanted) {
+      sendAck(packet->seq);
+    }
+    return;
+  }
+  playingSeq = packet->seq;
+  hornOn = true;
+  testOnly = false;
+  hornDeadlineMs = millis() + ((uint32_t)ALARM_DURATION_SEC * 1000UL);
+  playCurrentTrack();
+  if (!playbackWanted) {
+    sendAck(packet->seq);
+  }
+  Serial.print("Horn on, sequence ");
+  Serial.println(playingSeq);
+}
+
+/*
+ * Sounds the chosen track for a few seconds. A real siren is never cut
+ * short to make room for a test.
+ */
+void startTest(const AlarmPacket *packet) {
+  if (hornOn && !testOnly) {
+    Serial.println("Ignored a test because a real siren is sounding.");
+    return;
+  }
+  uint16_t seconds = packet->durationSec;
+  if (seconds == 0 || seconds > 10) {
+    seconds = 10;
+  }
+  if (packet->reserved >= 1) {
+    sirenTrack = packet->reserved;
+  }
+  testOnly = true;
+  hornOn = true;
+  playingSeq = 0;
+  hornDeadlineMs = millis() + ((uint32_t)seconds * 1000UL);
+  playCurrentTrack();
+  Serial.println("Horn test started.");
+}
+
+/*
+ * Remembers the siren file and loudness the phone chose.
+ */
+void applySettings(const AlarmPacket *packet) {
+  if (packet->reserved >= 1) {
+    sirenTrack = packet->reserved;
+  }
+  if (packet->durationSec <= 30) {
+    hornVolume = (uint8_t)packet->durationSec;
+  }
+  if (playerReady) {
+    player.volume(hornVolume);
+  }
+  extraAudio.setVolume((hornVolume * 21) / 30);
+  AlarmPacket ack = {};
+  ack.version = ALARM_PROTOCOL_VERSION;
+  ack.type = MSG_SETTINGS_ACK;
+  ack.nodeId = speakerNodeId();
+  ack.token = ALARM_TOKEN;
+  ack.seq = 0;
+  if (centralMacReady) {
+    esp_now_send(centralMac, (uint8_t *)&ack, sizeof(ack));
+  }
+  Serial.print("Siren track ");
+  Serial.print(sirenTrack);
+  Serial.print(" at volume ");
+  Serial.println(hornVolume);
+}
+
+/*
+ * Stops the horn only when the stop belongs to the alarm that is playing.
+ * A stop left over from the previous alarm must not cut a new one short.
+ */
+void stopHorn(const AlarmPacket *packet) {
+  if (packet->seq != playingSeq || playingSeq == 0) {
+    Serial.println("Ignored a stop for a different alarm.");
+    return;
+  }
+  silenceHorn();
+  sendAck(packet->seq);
+  Serial.println("Horn stopped by the central board.");
+}
+
+/*
+ * Applies one queued command. Untrusted packets are dropped with no reply.
+ */
+void handlePacket(const AlarmPacket *packet) {
+  if (!packetIsTrusted(packet)) {
+    Serial.println("Ignored an untrusted radio packet.");
+    return;
+  }
+  if (packet->type == MSG_ALARM_START) {
+    startHorn(packet);
+    return;
+  }
+  if (packet->type == MSG_ALARM_STOP) {
+    stopHorn(packet);
+    return;
+  }
+  if (packet->type == MSG_SETTINGS) {
+    applySettings(packet);
+    return;
+  }
+  if (packet->type == MSG_TEST) {
+    startTest(packet);
+    return;
+  }
+  if (packet->type == MSG_UPDATE) {
+    if (hornOn && !testOnly) {
+      Serial.println("Ignored an update because a real siren is sounding.");
+      return;
+    }
+    if (packet->durationSec == 1 && packet->reserved >= 2) {
+      askedTrackId = packet->reserved;
+      trackAsked = true;
+    } else {
+      updateAsked = true;
+    }
+  }
+}
+
+/*
+ * Pulls the next command out of the radio queue. Returns false when the
+ * queue is empty so the loop can watch the five-minute deadline instead.
+ */
+bool popPacket(AlarmPacket *packet) {
+  bool hasPacket = false;
+  portENTER_CRITICAL(&packetMux);
+  if (packetTail != packetHead) {
+    *packet = packetQueue[packetTail];
+    packetTail = (uint8_t)((packetTail + 1) % PACKET_QUEUE_LEN);
+    hasPacket = true;
+  }
+  portEXIT_CRITICAL(&packetMux);
+  return hasPacket;
+}
+
+/*
+ * Listens for the central board. Before WiFi joins, the channel is forced.
+ * After the router connects, the radio follows the router instead of
+ * leaving the station network.
+ */
+void startRadio(bool forceChannel) {
+  WiFi.persistent(false);
+  WiFi.mode(WIFI_STA);
+  WiFi.setAutoReconnect(true);
+  esp_wifi_set_ps(WIFI_PS_NONE);
+  if (forceChannel) {
+    esp_wifi_set_channel(ESPNOW_CHANNEL, WIFI_SECOND_CHAN_NONE);
+  }
+  if (radioReady) {
+    esp_now_deinit();
+    radioReady = false;
+  }
+  if (esp_now_init() != ESP_OK) {
+    Serial.println("Radio failed to start.");
+    return;
+  }
+  esp_now_register_recv_cb(onEspNowRecv);
+  radioReady = true;
+  if (!centralMacReady) {
+    return;
+  }
+  esp_now_peer_info_t peer = {};
+  memcpy(peer.peer_addr, centralMac, 6);
+  peer.channel = forceChannel ? ESPNOW_CHANNEL : 0;
+  peer.encrypt = false;
+  esp_err_t added = esp_now_add_peer(&peer);
+  if (added != ESP_OK && added != ESP_ERR_ESPNOW_EXIST) {
+    Serial.println("Could not address the central board.");
+  }
+}
+
+/*
+ * Brings ESP-NOW back after the router connects, without forcing the channel.
+ */
+void serviceWifi() {
+  static bool wasUp = false;
+  bool connected = WiFi.status() == WL_CONNECTED;
+  if (connected && !wasUp) {
+    startRadio(false);
+  }
+  wasUp = connected;
+}
+
+/*
+ * Pauses the file so the live voice can be heard, then plays it again
+ * when the phone lets go.
+ */
+void pauseForVoice() {
+  if (usingExtraTrack) {
+    extraAudio.pauseResume();
+    return;
+  }
+  if (playerReady) {
+    player.pause();
+  }
+}
+
+/*
+ * Plays the phone microphone out of the GPIO25 DAC. The file stays paused
+ * until the packets stop.
+ */
+void serviceVoice() {
+  int size = voiceSocket.parsePacket();
+  if (size <= 0) {
+    if (voiceUntilMs != 0 && (int32_t)(millis() - voiceUntilMs) >= 0) {
+      voiceUntilMs = 0;
+      if (hornOn) {
+        playCurrentTrack();
+      } else if (playerReady) {
+        player.stop();
+      }
+    }
+    return;
+  }
+  if (voiceUntilMs == 0) {
+    pauseForVoice();
+    setHornPowered(true);
+  }
+  voiceUntilMs = millis() + 300;
+  uint8_t raw[1024];
+  if (size > (int)sizeof(raw)) {
+    size = sizeof(raw);
+  }
+  int amount = voiceSocket.read(raw, size);
+  for (int index = 0; index + 1 < amount; index += 2) {
+    int sample = (int)(int16_t)((uint16_t)raw[index] | ((uint16_t)raw[index + 1] << 8));
+    int level = (sample + 32768) >> 8;
+    if (level < 0) {
+      level = 0;
+    }
+    if (level > 255) {
+      level = 255;
+    }
+    dacWrite(VOICE_DAC_PIN, (uint8_t)level);
+    delayMicroseconds(62);
+  }
+}
+
+/*
+ * Tells the central board this horn's address so voice packets can be forwarded.
+ */
+void sayHello() {
+  if (WiFi.status() != WL_CONNECTED) {
+    return;
+  }
+  if (lastHelloMs != 0 && (millis() - lastHelloMs) < 15000) {
+    return;
+  }
+  lastHelloMs = millis();
+  HTTPClient http;
+  String url = String("http://") + CENTRAL_HOST + "/speakers?id=" + SPEAKER_ID + "&version=" + FIRMWARE_VERSION;
+  if (!http.begin(url)) {
+    return;
+  }
+  int code = http.GET();
+  http.end();
+  if (code != 200) {
+    Serial.println("The central board did not take this horn's address.");
+  }
+}
+
+/*
+ * Copies one uploaded track from the central board onto this horn's card.
+ */
+void downloadTrack() {
+  if (!sdReady || WiFi.status() != WL_CONNECTED || (hornOn && !testOnly)) {
+    return;
+  }
+  trackAsked = false;
+  HTTPClient http;
+  String url = String("http://") + CENTRAL_HOST + "/tracks/latest?id=" + askedTrackId;
+  if (!http.begin(url)) {
+    return;
+  }
+  int code = http.GET();
+  if (code != 200) {
+    http.end();
+    Serial.println("The new track did not download.");
+    return;
+  }
+  char path[24];
+  snprintf(path, sizeof(path), "/track%d.mp3", askedTrackId);
+  File file = SD.open(path, FILE_WRITE);
+  if (!file) {
+    http.end();
+    Serial.println("The speaker card did not open for the new track.");
+    return;
+  }
+  WiFiClient *stream = http.getStreamPtr();
+  uint8_t buffer[512];
+  int remaining = http.getSize();
+  while (http.connected() && (remaining > 0 || remaining == -1)) {
+    int availableBytes = stream->available();
+    if (availableBytes <= 0) {
+      delay(1);
+      continue;
+    }
+    int amount = stream->readBytes(buffer, availableBytes > 512 ? 512 : availableBytes);
+    if (amount <= 0) {
+      break;
+    }
+    file.write(buffer, amount);
+    if (remaining > 0) {
+      remaining -= amount;
+    }
+  }
+  file.close();
+  http.end();
+  Serial.println("Stored a new track on the speaker card.");
+}
+
+/*
+ * Finds one value in the speaker section of the GitHub manifest.
+ */
+bool manifestField(const String &json, const char *field, String &out) {
+  int boardAt = json.indexOf("\"speaker\"");
+  if (boardAt < 0) {
+    return false;
+  }
+  int end = json.indexOf('}', boardAt);
+  if (end < 0) {
+    return false;
+  }
+  String slice = json.substring(boardAt, end);
+  String fieldKey = String("\"") + field + "\"";
+  int fieldAt = slice.indexOf(fieldKey);
+  if (fieldAt < 0) {
+    return false;
+  }
+  int colon = slice.indexOf(':', fieldAt);
+  if (colon < 0) {
+    return false;
+  }
+  int first = colon + 1;
+  while (first < (int)slice.length() && (slice[first] == ' ' || slice[first] == '"')) {
+    first++;
+  }
+  int last = first;
+  while (last < (int)slice.length() && slice[last] != '"' && slice[last] != ',' && slice[last] != '}') {
+    last++;
+  }
+  out = slice.substring(first, last);
+  out.trim();
+  return out.length() > 0;
+}
+
+/*
+ * Installs a published horn image only while the real siren is quiet.
+ */
+void installSpeakerUpdate() {
+  if (WiFi.status() != WL_CONNECTED || (hornOn && !testOnly)) {
+    return;
+  }
+  updateAsked = false;
+  HTTPClient http;
+  if (!http.begin(UPDATE_MANIFEST_URL)) {
+    return;
+  }
+  int code = http.GET();
+  if (code != 200) {
+    http.end();
+    Serial.println("The update list could not be read.");
+    return;
+  }
+  String body = http.getString();
+  http.end();
+  String version;
+  String binUrl;
+  if (!manifestField(body, "version", version) || version == FIRMWARE_VERSION) {
+    Serial.println("This horn is already on the published firmware.");
+    return;
+  }
+  if (!manifestField(body, "bin", binUrl)) {
+    Serial.println("The update list has no horn file.");
+    return;
+  }
+  Serial.println("Installing the horn update.");
+  HTTPUpdate updater;
+  t_httpUpdate_return result = updater.update(binUrl);
+  if (result != HTTP_UPDATE_OK) {
+    Serial.print("Horn update failed: ");
+    Serial.println(updater.getLastErrorString());
+  }
+}
+
+/*
+ * Prepares the horn: quiet amplifier, player, card, and radio. Playback
+ * waits for a real alarm so the speaker is silent at power-on.
+ */
+void setup() {
+  pinMode(STATUS_LED_PIN, OUTPUT);
+  pinMode(AMP_MUTE_PIN, OUTPUT);
+  setStatusLed(false);
+  setHornPowered(false);
+  Serial.begin(115200);
+  delay(200);
+  Serial.println();
+  Serial.print("Speaker ");
+  Serial.println(SPEAKER_ID);
+  Serial.print("Speaker MAC: ");
+  Serial.println(WiFi.macAddress());
+
+  if (SPEAKER_ID != 1 && SPEAKER_ID != 2) {
+    Serial.println("Set SPEAKER_ID to 1 or 2.");
+  }
+  centralMacReady = parseMac(CENTRAL_MAC, centralMac);
+  if (!centralMacReady) {
+    Serial.println("Set CENTRAL_MAC to the central board address.");
+  }
+
+  Serial2.begin(9600, SERIAL_8N1, DF_RX_PIN, DF_TX_PIN);
+  player.setTimeOut(800);
+  tryStartPlayer();
+  SPI.begin(SD_SCK_PIN, SD_MISO_PIN, SD_MOSI_PIN, SD_CS_PIN);
+  sdReady = SD.begin(SD_CS_PIN);
+  if (!sdReady) {
+    Serial.println("The speaker card did not start. New tracks stay unavailable.");
+  }
+  extraAudio.setPinout(I2S_BCLK_PIN, I2S_LRC_PIN, I2S_DOUT_PIN);
+  voiceSocket.begin(VOICE_PORT);
+  startRadio(true);
+  WiFi.begin(WIFI_SSID, WIFI_PASSWORD);
+}
+
+/*
+ * Plays, stops at five minutes, and keeps trying the memory card if it was
+ * not ready at boot. The deadline lives on this board so the horn still
+ * stops when the central board is offline.
+ */
+void loop() {
+  serviceWifi();
+  AlarmPacket packet;
+  while (popPacket(&packet)) {
+    handlePacket(&packet);
+  }
+
+  if (hornOn && (int32_t)(millis() - hornDeadlineMs) >= 0) {
+    bool wasTest = testOnly;
+    silenceHorn();
+    Serial.println(wasTest ? "Horn test finished." : "Horn stopped after five minutes.");
+  }
+
+  if (!playerReady) {
+    if (tryStartPlayer() && hornOn && playbackWanted && !usingExtraTrack) {
+      player.volume(hornVolume);
+      player.loop(DF_TRACK);
+      playbackWanted = false;
+      if (!testOnly) {
+        sendAck(playingSeq);
+      }
+    }
+  }
+
+  if (usingExtraTrack) {
+    extraAudio.loop();
+  }
+  serviceVoice();
+  sayHello();
+  if (trackAsked) {
+    downloadTrack();
+  } else if (updateAsked) {
+    installSpeakerUpdate();
+  }
+}

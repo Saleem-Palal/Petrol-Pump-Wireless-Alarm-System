@@ -1,0 +1,1543 @@
+/*
+ * Petrol pump alarm coordinator (ESP32).
+ *
+ * Hears the five buttons over ESP-NOW, starts both horns, and tells
+ * Firebase that the siren is on. The phone is the only early stop.
+ * A WiFi or Firebase failure does not cancel a sounding alarm.
+ *
+ * Board: ESP32 Dev Module.
+ * Library: "Firebase Arduino Client Library for ESP8266 and ESP32" by Mobizt.
+ *
+ * PACKET LAYOUT — keep this block identical in all three sketches.
+ */
+
+static const uint8_t ALARM_PROTOCOL_VERSION = 2;
+static const uint8_t MSG_ALARM_START = 1;
+static const uint8_t MSG_ALARM_STOP = 2;
+static const uint8_t MSG_ACK = 3;
+static const uint8_t MSG_SETTINGS = 4;
+static const uint8_t MSG_TEST = 5;
+static const uint8_t MSG_STATUS = 6;
+static const uint8_t MSG_UPDATE = 7;
+static const uint8_t MSG_SETTINGS_ACK = 8;
+static const uint8_t ESPNOW_CHANNEL = 1;
+static const uint32_t ALARM_TOKEN = 0xA5C3F17EUL;
+static const uint16_t ALARM_DURATION_SEC = 300;
+static const uint16_t LOW_CELL_MV = 3500;
+
+typedef struct __attribute__((packed)) {
+  uint8_t version;
+  uint8_t type;
+  uint8_t nodeId;
+  uint8_t reserved;
+  uint32_t token;
+  uint32_t seq;
+  uint16_t durationSec;
+  uint16_t millivolts;
+} AlarmPacket;
+
+static_assert(sizeof(AlarmPacket) == 16, "Alarm packet size drifted");
+
+// ---- Station settings. Replace every CHANGE_ME value before upload. ----
+static const char *WIFI_SSID = "STATION_WIFI";
+static const char *WIFI_PASSWORD = "CHANGE_ME";
+static const char *FIREBASE_API_KEY = "CHANGE_ME";
+static const char *FIREBASE_DATABASE_URL = "https://CHANGE_ME-default-rtdb.firebaseio.com";
+static const char *DEVICE_EMAIL = "device@petrol.local";
+static const char *DEVICE_PASSWORD = "CHANGE_ME";
+static const char *STATION_ID = "petrol-1";
+static const char *SPEAKER_1_MAC = "FF:FF:FF:FF:FF:FF";
+static const char *SPEAKER_2_MAC = "FF:FF:FF:FF:FF:FF";
+static const char *BUTTON_LABELS[5] = {
+    "Button 1", "Button 2", "Button 3", "Button 4", "Button 5"};
+static const char *UPDATE_MANIFEST_URL =
+    "https://github.com/placeholder/petrol-pump-alarm/releases/latest/download/manifest.json";
+static const char *FIRMWARE_VERSION = "1.0.0";
+static const char *MDNS_NAME = "pump-alarm";
+static const int VOICE_IN_PORT = 4210;
+static const int VOICE_OUT_PORT = 4211;
+static const int MAX_TRACK_BYTES = 180000;
+static const uint32_t UPDATE_CHECK_MS = 3600000UL;
+
+static const int STATUS_LED_PIN = 2;
+static const uint32_t SPEAKER_RETRY_MS = 500;
+static const uint32_t SPEAKER_RETRY_BUDGET_MS = 10000;
+static const uint32_t CLOUD_RETRY_MS = 2000;
+static const uint32_t WIFI_GRACE_MS = 12000;
+static const uint32_t STREAM_RESTART_MS = 3000;
+
+#include <WiFi.h>
+#include <esp_now.h>
+#include <esp_wifi.h>
+#include <sys/time.h>
+#include <WebServer.h>
+#include <ESPmDNS.h>
+#include <WiFiUdp.h>
+#include <HTTPUpdate.h>
+#include <HTTPClient.h>
+#include <LittleFS.h>
+#include <Preferences.h>
+#include <Firebase_ESP_Client.h>
+#include "addons/TokenHelper.h"
+
+enum RunPhase {
+  PHASE_IDLE = 0,
+  PHASE_RINGING = 1,
+  PHASE_STOPPING = 2
+};
+
+FirebaseData cloudData;
+FirebaseData streamData;
+FirebaseAuth auth;
+FirebaseConfig firebaseConfig;
+
+String alarmPath;
+String commandPath;
+String stationPath;
+
+uint8_t speakerMac[2][6];
+bool speakerMacReady[2] = {false, false};
+bool radioReady = false;
+bool streamStarted = false;
+bool streamNeedsRestart = false;
+bool cloudDirty = false;
+bool clockReady = false;
+bool wifiWarningShown = false;
+bool channelWarningShown = false;
+bool wifiLinkUp = false;
+
+RunPhase phase = PHASE_IDLE;
+bool alarmActive = false;
+uint8_t alarmButtonId = 0;
+uint32_t alarmSeq = 0;
+uint32_t alarmStartedMs = 0;
+uint32_t alarmEndsAtMs = 0;
+uint32_t lastSeqByNode[5] = {0, 0, 0, 0, 0};
+bool startAck[2] = {false, false};
+bool stopAck[2] = {false, false};
+uint32_t speakerBurstUntilMs = 0;
+uint32_t lastSpeakerTryMs = 0;
+uint32_t lastCloudTryMs = 0;
+uint32_t lastStreamRestartMs = 0;
+uint32_t wifiLostAtMs = 0;
+
+volatile bool stopPending = false;
+volatile uint32_t stopSeqPending = 0;
+char stopByPending[32] = "phone";
+
+struct ButtonRecord {
+  char name[24];
+  uint16_t millivolts;
+  uint64_t lastPressEpoch;
+  bool lowSeen;
+};
+
+struct HistoryRecord {
+  uint8_t buttonId;
+  uint64_t pressedAt;
+  uint64_t stoppedAt;
+  char stoppedBy[32];
+  bool used;
+};
+
+struct TrackRecord {
+  uint8_t id;
+  char name[24];
+};
+
+ButtonRecord buttonState[5];
+HistoryRecord historyRows[16];
+TrackRecord trackTable[8];
+uint8_t trackCount = 1;
+uint8_t sirenTrack = 1;
+uint8_t hornVolume = 20;
+bool hornTesting = false;
+uint32_t testUntilMs = 0;
+bool stationDirty = false;
+bool mdnsStarted = false;
+uint32_t lastUpdateCheckMs = 0;
+IPAddress speakerIp[2];
+
+WebServer phoneServer(80);
+WiFiUDP voiceIn;
+WiFiUDP voiceOut;
+Preferences stationPrefs;
+
+volatile bool commandPending = false;
+char pendingAction[32] = "";
+char pendingText[32] = "";
+int pendingId = 0;
+int pendingNumber = 0;
+portMUX_TYPE commandMux = portMUX_INITIALIZER_UNLOCKED;
+
+static const int PACKET_QUEUE_LEN = 8;
+AlarmPacket packetQueue[PACKET_QUEUE_LEN];
+uint8_t packetHead = 0;
+uint8_t packetTail = 0;
+portMUX_TYPE packetMux = portMUX_INITIALIZER_UNLOCKED;
+
+/*
+ * Turns a MAC copied from a speaker's serial monitor into six bytes.
+ * The placeholder is rejected so the coordinator does not transmit at nobody.
+ */
+bool parseMac(const char *text, uint8_t out[6]) {
+  unsigned int byte0 = 0;
+  unsigned int byte1 = 0;
+  unsigned int byte2 = 0;
+  unsigned int byte3 = 0;
+  unsigned int byte4 = 0;
+  unsigned int byte5 = 0;
+  if (text == nullptr) {
+    return false;
+  }
+  int count = sscanf(text, "%x:%x:%x:%x:%x:%x", &byte0, &byte1, &byte2, &byte3, &byte4, &byte5);
+  if (count != 6) {
+    return false;
+  }
+  unsigned int bytes[6] = {byte0, byte1, byte2, byte3, byte4, byte5};
+  bool anySet = false;
+  for (int index = 0; index < 6; index++) {
+    if (bytes[index] > 255) {
+      return false;
+    }
+    out[index] = (uint8_t)bytes[index];
+    if (out[index] != 0x00 && out[index] != 0xFF) {
+      anySet = true;
+    }
+  }
+  return anySet;
+}
+
+/*
+ * Accepts only a packet that belongs to this station. Noise and other
+ * ESP-NOW gadgets on the channel are ignored.
+ */
+bool packetIsTrusted(const AlarmPacket *packet) {
+  bool knownVersion = packet->version == 1 || packet->version == ALARM_PROTOCOL_VERSION;
+  return knownVersion && packet->token == ALARM_TOKEN;
+}
+
+/*
+ * The onboard LED follows the siren. It stays off while the alarm is idle
+ * or while a stop is being delivered.
+ */
+void setStatusLed(bool on) {
+  digitalWrite(STATUS_LED_PIN, on ? HIGH : LOW);
+}
+
+/*
+ * Marks the phone record dirty and due immediately. The siren itself does
+ * not wait on this write.
+ */
+void markCloudDirty() {
+  cloudDirty = true;
+  lastCloudTryMs = millis() - CLOUD_RETRY_MS;
+}
+
+/*
+ * Stores a radio packet for the main loop. The callback only copies bytes
+ * so the WiFi task is not stuck parsing an alarm.
+ */
+void queuePacket(const uint8_t *data, int len) {
+  if (data == nullptr || (len != 16 && len != 14)) {
+    return;
+  }
+  AlarmPacket packet = {};
+  memcpy(&packet, data, (size_t)len);
+  portENTER_CRITICAL(&packetMux);
+  uint8_t next = (uint8_t)((packetHead + 1) % PACKET_QUEUE_LEN);
+  if (next != packetTail) {
+    packetQueue[packetHead] = packet;
+    packetHead = next;
+  }
+  portEXIT_CRITICAL(&packetMux);
+}
+
+#if defined(ESP_ARDUINO_VERSION_MAJOR) && ESP_ARDUINO_VERSION_MAJOR >= 3
+/*
+ * Receives button presses and horn replies on Arduino-ESP32 core 3.
+ */
+void onEspNowRecv(const esp_now_recv_info_t *info, const uint8_t *data, int len) {
+  (void)info;
+  queuePacket(data, len);
+}
+#else
+/*
+ * Receives button presses and horn replies on Arduino-ESP32 core 2.
+ */
+void onEspNowRecv(const uint8_t *mac, const uint8_t *data, int len) {
+  (void)mac;
+  queuePacket(data, len);
+}
+#endif
+
+/*
+ * Returns the next queued radio packet, or false when nothing is waiting.
+ */
+bool popPacket(AlarmPacket *packet) {
+  bool hasPacket = false;
+  portENTER_CRITICAL(&packetMux);
+  if (packetTail != packetHead) {
+    *packet = packetQueue[packetTail];
+    packetTail = (uint8_t)((packetTail + 1) % PACKET_QUEUE_LEN);
+    hasPacket = true;
+  }
+  portEXIT_CRITICAL(&packetMux);
+  return hasPacket;
+}
+
+/*
+ * Remembers which horn answered. Replies for an older alarm are ignored so
+ * a late acknowledgement cannot be credited to the alarm now sounding.
+ */
+void noteSpeakerAck(const AlarmPacket *packet) {
+  if (packet->seq != alarmSeq || alarmSeq == 0) {
+    return;
+  }
+  int index = -1;
+  if (packet->nodeId == 11) {
+    index = 0;
+  } else if (packet->nodeId == 12) {
+    index = 1;
+  }
+  if (index < 0) {
+    return;
+  }
+  if (phase == PHASE_RINGING && !startAck[index]) {
+    startAck[index] = true;
+    markCloudDirty();
+    Serial.print("Speaker ");
+    Serial.print(index + 1);
+    Serial.println(" confirmed the alarm.");
+  } else if (phase == PHASE_STOPPING) {
+    stopAck[index] = true;
+  }
+}
+
+/*
+ * Asks one horn to start or stop. A horn with no MAC configured is skipped
+ * and reported as not confirmed.
+ */
+void sendToSpeaker(int index, uint8_t type) {
+  if (!radioReady || !speakerMacReady[index]) {
+    return;
+  }
+  AlarmPacket packet = {};
+  packet.version = ALARM_PROTOCOL_VERSION;
+  packet.type = type;
+  packet.nodeId = 0;
+  packet.reserved = 0;
+  packet.token = ALARM_TOKEN;
+  packet.seq = alarmSeq;
+  packet.durationSec = ALARM_DURATION_SEC;
+  esp_now_send(speakerMac[index], (uint8_t *)&packet, sizeof(packet));
+}
+
+/*
+ * Repeats the current command to any horn that has not answered yet.
+ * Retries stop after ten seconds so a missing horn cannot block the other.
+ */
+void retrySpeakers() {
+  if (phase != PHASE_RINGING && phase != PHASE_STOPPING) {
+    return;
+  }
+  if ((int32_t)(millis() - speakerBurstUntilMs) >= 0) {
+    return;
+  }
+  if (lastSpeakerTryMs != 0 && (millis() - lastSpeakerTryMs) < SPEAKER_RETRY_MS) {
+    return;
+  }
+  bool *acks = (phase == PHASE_RINGING) ? startAck : stopAck;
+  if (acks[0] && acks[1]) {
+    return;
+  }
+  lastSpeakerTryMs = millis();
+  uint8_t type = (phase == PHASE_RINGING) ? MSG_ALARM_START : MSG_ALARM_STOP;
+  if (!acks[0]) {
+    sendToSpeaker(0, type);
+  }
+  if (!acks[1]) {
+    sendToSpeaker(1, type);
+  }
+}
+
+/*
+ * Opens a fresh ten-second window of horn commands. Used both when an alarm
+ * starts and when the phone asks for silence.
+ */
+void kickSpeakerBurst() {
+  speakerBurstUntilMs = millis() + SPEAKER_RETRY_BUDGET_MS;
+  lastSpeakerTryMs = 0;
+}
+
+/*
+ * Begins a five-minute alarm from a button press. A second press while the
+ * siren is already on restarts the five minutes and shows the new button.
+ * The same press repeated by the radio does not add time.
+ */
+void beginAlarm(const AlarmPacket *packet) {
+  alarmActive = true;
+  alarmButtonId = packet->nodeId;
+  alarmSeq = packet->seq;
+  alarmStartedMs = millis();
+  alarmEndsAtMs = alarmStartedMs + ((uint32_t)ALARM_DURATION_SEC * 1000UL);
+  startAck[0] = false;
+  startAck[1] = false;
+  stopAck[0] = false;
+  stopAck[1] = false;
+  phase = PHASE_RINGING;
+  setStatusLed(true);
+  kickSpeakerBurst();
+  markCloudDirty();
+  rememberPress(packet);
+  Serial.print("Alarm from button ");
+  Serial.println(alarmButtonId);
+}
+
+/*
+ * Ends the alarm in the phone record immediately, then tells the horns to
+ * stop. The horns also stop themselves at five minutes if this message is lost.
+ */
+void beginStop(const char *reason) {
+  if (phase == PHASE_IDLE) {
+    return;
+  }
+  alarmActive = false;
+  phase = PHASE_STOPPING;
+  stopAck[0] = false;
+  stopAck[1] = false;
+  setStatusLed(false);
+  kickSpeakerBurst();
+  markCloudDirty();
+  closeOpenHistory(stopByPending[0] != '\0' ? stopByPending : reason);
+  Serial.print("Stopping alarm: ");
+  Serial.println(reason);
+}
+
+/*
+ * Applies one button press or horn reply. A stop is not handled here;
+ * stops arrive from the phone, not from the radio.
+ */
+void handlePacket(const AlarmPacket *packet) {
+  if (!packetIsTrusted(packet)) {
+    Serial.println("Ignored an untrusted radio packet.");
+    return;
+  }
+  if (packet->type == MSG_ACK || packet->type == MSG_SETTINGS_ACK) {
+    noteSpeakerAck(packet);
+    return;
+  }
+  if (packet->type == MSG_STATUS) {
+    rememberVoltage(packet);
+    return;
+  }
+  if (packet->type != MSG_ALARM_START) {
+    return;
+  }
+  if (packet->nodeId < 1 || packet->nodeId > 5) {
+    Serial.println("Ignored a press from an unknown button.");
+    return;
+  }
+  uint8_t index = (uint8_t)(packet->nodeId - 1);
+  if (lastSeqByNode[index] == packet->seq) {
+    rememberVoltage(packet);
+    return;
+  }
+  lastSeqByNode[index] = packet->seq;
+  beginAlarm(packet);
+}
+
+/*
+ * Reads a phone stop request captured by the Firebase listener. The request
+ * is obeyed only when it names the alarm that is sounding now. An older
+ * request must not cancel the next emergency.
+ */
+void applyPendingStop() {
+  if (!stopPending) {
+    return;
+  }
+  uint32_t seq = stopSeqPending;
+  stopPending = false;
+  if (phase == PHASE_RINGING && alarmActive && seq == alarmSeq && seq != 0) {
+    beginStop(stopByPending);
+    return;
+  }
+  Serial.println("Ignored a stop for a different alarm.");
+}
+
+/*
+ * Ends the siren when its five minutes are up, even if the phone is offline.
+ * Going idle after a stop burst keeps the retry window finite.
+ */
+void serviceAlarmClock() {
+  if (phase == PHASE_RINGING && (int32_t)(millis() - alarmEndsAtMs) >= 0) {
+    strncpy(stopByPending, "five-minute timer", sizeof(stopByPending) - 1);
+    stopByPending[sizeof(stopByPending) - 1] = '\0';
+    beginStop("five minutes");
+  }
+  if (phase == PHASE_STOPPING && (int32_t)(millis() - speakerBurstUntilMs) >= 0) {
+    phase = PHASE_IDLE;
+  }
+  if (hornTesting && (int32_t)(millis() - testUntilMs) >= 0) {
+    hornTesting = false;
+    stationDirty = true;
+  }
+  retrySpeakers();
+}
+
+/*
+ * Joins the station router when it is down, but never clears an alarm
+ * because of that. A warning is held back for 12 seconds so a short dropout
+ * does not look like a dead coordinator. A fresh WiFi connection restarts
+ * ESP-NOW, because joining the router knocks the radio down.
+ */
+void serviceWifi() {
+  bool connected = WiFi.status() == WL_CONNECTED;
+  if (connected && !wifiLinkUp) {
+    // Joining the router restarts the radio. Bring ESP-NOW back without
+    // forcing the channel, or the board would leave the router.
+    startRadio(false);
+    startPhoneLink();
+    channelWarningShown = false;
+  }
+  wifiLinkUp = connected;
+  if (connected) {
+    wifiLostAtMs = 0;
+    wifiWarningShown = false;
+    if (!channelWarningShown && WiFi.channel() != ESPNOW_CHANNEL) {
+      channelWarningShown = true;
+      Serial.print("Router channel is ");
+      Serial.print(WiFi.channel());
+      Serial.print(". Buttons and horns are on channel ");
+      Serial.print(ESPNOW_CHANNEL);
+      Serial.println(". Fix the router channel or they will not be heard.");
+    }
+    return;
+  }
+  if (wifiLostAtMs == 0) {
+    wifiLostAtMs = millis();
+  }
+  if (!wifiWarningShown && (millis() - wifiLostAtMs) >= WIFI_GRACE_MS) {
+    wifiWarningShown = true;
+    Serial.println("Station WiFi is down. The siren still runs locally.");
+  }
+}
+
+/*
+ * Current UTC time in milliseconds, or 0 when the clock is not set yet.
+ * Zero tells the phone to wait rather than show a made-up countdown.
+ */
+uint64_t epochMsOrZero() {
+  struct timeval timeValue;
+  if (gettimeofday(&timeValue, nullptr) != 0 || timeValue.tv_sec < 1700000000) {
+    return 0;
+  }
+  return ((uint64_t)timeValue.tv_sec * 1000ULL) + ((uint64_t)timeValue.tv_usec / 1000ULL);
+}
+
+/*
+ * Writes the alarm the phone is showing. Failure leaves the siren as it is
+ * and asks for another try. The internet is not allowed to decide that the
+ * emergency is over.
+ */
+bool publishAlarm() {
+  uint64_t nowMs = epochMsOrZero();
+  uint64_t endsAtMs = 0;
+  uint64_t startedAtMs = 0;
+  if (nowMs != 0 && alarmActive) {
+    uint32_t remainingMs = 0;
+    if ((int32_t)(alarmEndsAtMs - millis()) > 0) {
+      remainingMs = alarmEndsAtMs - millis();
+    }
+    endsAtMs = nowMs + remainingMs;
+    startedAtMs = endsAtMs - ((uint64_t)ALARM_DURATION_SEC * 1000ULL);
+  }
+  const char *label = "Button";
+  if (alarmButtonId >= 1 && alarmButtonId <= 5) {
+    label = buttonState[alarmButtonId - 1].name;
+  }
+
+  FirebaseJson json;
+  json.set("active", alarmActive);
+  json.set("buttonId", (int)alarmButtonId);
+  json.set("buttonLabel", label);
+  json.set("seq", (int)alarmSeq);
+  json.set("startedAt", (double)startedAtMs);
+  json.set("endsAt", (double)endsAtMs);
+  json.set("speaker1Ok", startAck[0]);
+  json.set("speaker2Ok", startAck[1]);
+  json.set("updatedAt", (double)nowMs);
+
+  if (!Firebase.RTDB.setJSON(&cloudData, alarmPath, &json)) {
+    Serial.print("Phone update failed: ");
+    Serial.println(cloudData.errorReason());
+    return false;
+  }
+  return true;
+}
+
+/*
+ * Keeps the Firebase sign-in and the stop listener alive. A dropped listener
+ * is restarted, because a dead listener is how a phone stop would be missed.
+ */
+void serviceCloud() {
+  if (WiFi.status() != WL_CONNECTED || !Firebase.ready()) {
+    return;
+  }
+  struct tm timeInfo;
+  if (!clockReady && getLocalTime(&timeInfo, 0)) {
+    clockReady = true;
+    if (alarmActive) {
+      markCloudDirty();
+    }
+  }
+  if (streamNeedsRestart && (millis() - lastStreamRestartMs) >= STREAM_RESTART_MS) {
+    Firebase.RTDB.endStream(&streamData);
+    streamStarted = false;
+    streamNeedsRestart = false;
+    lastStreamRestartMs = 0;
+  }
+  if (!streamStarted && (lastStreamRestartMs == 0 || (millis() - lastStreamRestartMs) >= STREAM_RESTART_MS)) {
+    lastStreamRestartMs = millis();
+    streamStarted = Firebase.RTDB.beginStream(&streamData, commandPath);
+    if (streamStarted) {
+      Firebase.RTDB.setStreamCallback(&streamData, onCommandStream, onStreamTimeout);
+    } else {
+      Serial.print("Stop listener failed: ");
+      Serial.println(streamData.errorReason());
+    }
+  }
+  if (cloudDirty && (millis() - lastCloudTryMs) >= CLOUD_RETRY_MS) {
+    lastCloudTryMs = millis();
+    if (publishAlarm()) {
+      cloudDirty = false;
+    }
+  }
+}
+
+/*
+ * Captures a stop written by the phone. The Firebase task must not do the
+ * horn work itself, so the main loop applies it on the next pass.
+ */
+void onCommandStream(FirebaseStream data) {
+  if (data.dataType() != "json") {
+    return;
+  }
+  FirebaseJson json;
+  json.setJsonData(data.stringData());
+  FirebaseJsonData actionField;
+  FirebaseJsonData seqField;
+  FirebaseJsonData byField;
+  json.get(actionField, "action");
+  json.get(seqField, "alarmSeq");
+  json.get(byField, "by");
+  if (!actionField.success) {
+    return;
+  }
+  String action = actionField.to<String>();
+  if (action == "stop") {
+    if (!seqField.success) {
+      return;
+    }
+    stopSeqPending = (uint32_t)seqField.to<int>();
+    if (byField.success) {
+      String who = byField.to<String>();
+      strncpy(stopByPending, who.c_str(), sizeof(stopByPending) - 1);
+      stopByPending[sizeof(stopByPending) - 1] = '\0';
+    } else {
+      strncpy(stopByPending, "phone", sizeof(stopByPending) - 1);
+    }
+    stopPending = true;
+    return;
+  }
+  queueCloudCommand(json, action);
+}
+
+/*
+ * Asks the main loop to reopen the stop listener. Ignoring this timeout
+ * would leave the phone unable to silence the horns.
+ */
+void onStreamTimeout(bool timeout) {
+  if (timeout) {
+    streamNeedsRestart = true;
+  }
+}
+
+/*
+ * Starts ESP-NOW. Before WiFi joins, the channel is forced so a button
+ * pressed during boot is still heard. After the router connects, the radio
+ * is started again without forcing the channel, because forcing it would
+ * drop the station off WiFi. Buttons are heard only when the router is on
+ * ESPNOW_CHANNEL.
+ */
+void startRadio(bool forceChannel) {
+  WiFi.persistent(false);
+  WiFi.mode(WIFI_STA);
+  WiFi.setAutoReconnect(true);
+  esp_wifi_set_ps(WIFI_PS_NONE);
+  if (forceChannel) {
+    esp_wifi_set_channel(ESPNOW_CHANNEL, WIFI_SECOND_CHAN_NONE);
+  }
+  if (radioReady) {
+    esp_now_deinit();
+    radioReady = false;
+  }
+  if (esp_now_init() != ESP_OK) {
+    Serial.println("Radio failed to start.");
+    return;
+  }
+  esp_now_register_recv_cb(onEspNowRecv);
+  for (int index = 0; index < 2; index++) {
+    if (!speakerMacReady[index]) {
+      continue;
+    }
+    esp_now_peer_info_t peer = {};
+    memcpy(peer.peer_addr, speakerMac[index], 6);
+    peer.channel = 0;
+    peer.encrypt = false;
+    esp_err_t added = esp_now_add_peer(&peer);
+    if (added != ESP_OK && added != ESP_ERR_ESPNOW_EXIST) {
+      Serial.print("Could not add speaker ");
+      Serial.println(index + 1);
+    }
+  }
+  radioReady = true;
+}
+
+String availableApp = "";
+String availableCentral = "";
+String availableSpeaker = "";
+String availableButton = "";
+String speakerInstalled[2] = {"", ""};
+File uploadFile;
+size_t uploadBytes = 0;
+bool uploadRejected = false;
+bool updateRequested = false;
+
+/*
+ * Copies a name into a fixed label and drops quotes so it cannot break
+ * the station page the phone is reading.
+ */
+void copyLabel(char *dest, size_t length, const char *source) {
+  size_t used = 0;
+  if (source == nullptr) {
+    dest[0] = '\0';
+    return;
+  }
+  while (source[used] != '\0' && used + 1 < length) {
+    char letter = source[used];
+    if (letter == '"' || letter == '\\' || letter < 32) {
+      letter = ' ';
+    }
+    dest[used] = letter;
+    used++;
+  }
+  dest[used] = '\0';
+}
+
+/*
+ * Reads one quoted or plain value from a small JSON object the phone sent.
+ */
+bool jsonStringField(const String &json, const char *key, String &out) {
+  String fieldKey = String("\"") + key + "\"";
+  int fieldAt = json.indexOf(fieldKey);
+  if (fieldAt < 0) {
+    return false;
+  }
+  int colon = json.indexOf(':', fieldAt + fieldKey.length());
+  if (colon < 0) {
+    return false;
+  }
+  int first = colon + 1;
+  while (first < (int)json.length() && (json[first] == ' ' || json[first] == '"')) {
+    first++;
+  }
+  int last = first;
+  while (last < (int)json.length() && json[last] != '"' && json[last] != ',' && json[last] != '}') {
+    last++;
+  }
+  out = json.substring(first, last);
+  out.trim();
+  return out.length() > 0;
+}
+
+/*
+ * Prints a clock time the phone can turn back into a date.
+ */
+String u64Text(uint64_t value) {
+  char buffer[24];
+  snprintf(buffer, sizeof(buffer), "%llu", (unsigned long long)value);
+  return String(buffer);
+}
+void loadStationMemory() {
+  for (int index = 0; index < 5; index++) {
+    snprintf(buttonState[index].name, sizeof(buttonState[index].name), "%s", BUTTON_LABELS[index]);
+    buttonState[index].millivolts = 0;
+    buttonState[index].lastPressEpoch = 0;
+    buttonState[index].lowSeen = false;
+  }
+  trackTable[0].id = 1;
+  strncpy(trackTable[0].name, "Siren", sizeof(trackTable[0].name) - 1);
+  trackCount = 1;
+  if (!LittleFS.begin(true)) {
+    Serial.println("The track store did not start. New audio files cannot be kept.");
+  }
+  stationPrefs.begin("pump", false);
+  for (int index = 0; index < 5; index++) {
+    String key = String("name") + index;
+    String stored = stationPrefs.getString(key.c_str(), "");
+    if (stored.length() > 0) {
+      copyLabel(buttonState[index].name, sizeof(buttonState[index].name), stored.c_str());
+    }
+  }
+  sirenTrack = (uint8_t)stationPrefs.getUChar("track", 1);
+  hornVolume = (uint8_t)stationPrefs.getUChar("volume", 20);
+  if (hornVolume > 30) {
+    hornVolume = 20;
+  }
+  File historyFile = LittleFS.open("/history.bin", "r");
+  if (historyFile && historyFile.size() == sizeof(historyRows)) {
+    historyFile.read((uint8_t *)historyRows, sizeof(historyRows));
+  }
+  if (historyFile) {
+    historyFile.close();
+  }
+  File trackFile = LittleFS.open("/tracks.bin", "r");
+  if (trackFile && trackFile.size() == sizeof(trackTable)) {
+    trackFile.read((uint8_t *)trackTable, sizeof(trackTable));
+    trackCount = 0;
+    for (int index = 0; index < 8; index++) {
+      if (trackTable[index].id != 0) {
+        trackCount++;
+      }
+    }
+    if (trackCount == 0) {
+      trackTable[0].id = 1;
+      strncpy(trackTable[0].name, "Siren", sizeof(trackTable[0].name) - 1);
+      trackCount = 1;
+    }
+  }
+  if (trackFile) {
+    trackFile.close();
+  }
+}
+
+/*
+ * Writes the press log so a reboot does not wipe what the phone last showed.
+ */
+void saveHistory() {
+  File historyFile = LittleFS.open("/history.bin", "w");
+  if (!historyFile) {
+    Serial.println("The press log could not be saved.");
+    return;
+  }
+  historyFile.write((const uint8_t *)historyRows, sizeof(historyRows));
+  historyFile.close();
+}
+
+/*
+ * Writes the track list beside the files themselves.
+ */
+void saveTracks() {
+  File trackFile = LittleFS.open("/tracks.bin", "w");
+  if (!trackFile) {
+    return;
+  }
+  trackFile.write((const uint8_t *)trackTable, sizeof(trackTable));
+  trackFile.close();
+}
+
+/*
+ * Stores the cell reading from a press or a daily wake. The first time a
+ * cell falls under the low line, the phone is told.
+ */
+void rememberVoltage(const AlarmPacket *packet) {
+  if (packet->nodeId < 1 || packet->nodeId > 5) {
+    return;
+  }
+  ButtonRecord *button = &buttonState[packet->nodeId - 1];
+  if (packet->millivolts == 0) {
+    return;
+  }
+  bool wasLow = button->lowSeen;
+  button->millivolts = packet->millivolts;
+  if (packet->millivolts < LOW_CELL_MV) {
+    button->lowSeen = true;
+    if (!wasLow) {
+      Serial.print("Low cell on button ");
+      Serial.println(packet->nodeId);
+    }
+  }
+  stationDirty = true;
+}
+
+/*
+ * Adds the press that just started the siren. The row stays open until
+ * the phone or the five-minute timer stops it.
+ */
+void rememberPress(const AlarmPacket *packet) {
+  rememberVoltage(packet);
+  if (packet->nodeId < 1 || packet->nodeId > 5) {
+    return;
+  }
+  uint64_t nowEpoch = epochMsOrZero();
+  buttonState[packet->nodeId - 1].lastPressEpoch = nowEpoch;
+  for (int index = 15; index > 0; index--) {
+    historyRows[index] = historyRows[index - 1];
+  }
+  historyRows[0].used = true;
+  historyRows[0].buttonId = packet->nodeId;
+  historyRows[0].pressedAt = nowEpoch;
+  historyRows[0].stoppedAt = 0;
+  historyRows[0].stoppedBy[0] = '\0';
+  saveHistory();
+  stationDirty = true;
+}
+
+/*
+ * Fills in who stopped the open press. The horns are silenced separately.
+ */
+void closeOpenHistory(const char *stoppedBy) {
+  uint64_t nowEpoch = epochMsOrZero();
+  for (int index = 0; index < 16; index++) {
+    if (!historyRows[index].used || historyRows[index].stoppedAt != 0) {
+      continue;
+    }
+    historyRows[index].stoppedAt = nowEpoch;
+    copyLabel(historyRows[index].stoppedBy, sizeof(historyRows[index].stoppedBy), stoppedBy);
+  }
+  saveHistory();
+  stationDirty = true;
+}
+
+/*
+ * Tells both horns to change track, volume, play a short test, or update.
+ */
+void sendControl(uint8_t type, uint8_t reserved, uint16_t duration) {
+  if (!radioReady) {
+    return;
+  }
+  for (int index = 0; index < 2; index++) {
+    if (!speakerMacReady[index]) {
+      continue;
+    }
+    AlarmPacket packet = {};
+    packet.version = ALARM_PROTOCOL_VERSION;
+    packet.type = type;
+    packet.nodeId = 0;
+    packet.reserved = reserved;
+    packet.token = ALARM_TOKEN;
+    packet.seq = alarmSeq == 0 ? 1 : alarmSeq;
+    packet.durationSec = duration;
+    packet.millivolts = 0;
+    esp_now_send(speakerMac[index], (uint8_t *)&packet, sizeof(packet));
+  }
+}
+
+/*
+ * Applies a track and loudness choice, then tells both horns.
+ */
+void applyHornSettings(int trackId, int volume) {
+  if (trackId >= 1 && trackId <= trackCount) {
+    sirenTrack = (uint8_t)trackId;
+  }
+  if (volume >= 0 && volume <= 30) {
+    hornVolume = (uint8_t)volume;
+  }
+  stationPrefs.putUChar("track", sirenTrack);
+  stationPrefs.putUChar("volume", hornVolume);
+  sendControl(MSG_SETTINGS, sirenTrack, hornVolume);
+  stationDirty = true;
+}
+
+/*
+ * Starts a ten-second horn test only while the real siren is quiet.
+ */
+bool startHornTest(int seconds) {
+  if (phase != PHASE_IDLE) {
+    return false;
+  }
+  if (seconds <= 0 || seconds > 10) {
+    seconds = 10;
+  }
+  hornTesting = true;
+  testUntilMs = millis() + ((uint32_t)seconds * 1000UL);
+  sendControl(MSG_TEST, sirenTrack, (uint16_t)seconds);
+  stationDirty = true;
+  return true;
+}
+
+/*
+ * Holds a cloud command until the main loop can apply it. The Firebase
+ * task must not start a horn test itself.
+ */
+void queueCloudCommand(FirebaseJson &json, const String &action) {
+  FirebaseJsonData idField;
+  FirebaseJsonData nameField;
+  FirebaseJsonData trackField;
+  FirebaseJsonData volumeField;
+  FirebaseJsonData secondsField;
+  FirebaseJsonData boardField;
+  json.get(idField, "body/id");
+  json.get(nameField, "body/name");
+  json.get(trackField, "body/sirenTrack");
+  json.get(volumeField, "body/volume");
+  json.get(secondsField, "body/seconds");
+  json.get(boardField, "body/board");
+  portENTER_CRITICAL(&commandMux);
+  strncpy(pendingAction, action.c_str(), sizeof(pendingAction) - 1);
+  pendingAction[sizeof(pendingAction) - 1] = '\0';
+  pendingText[0] = '\0';
+  pendingId = 0;
+  pendingNumber = 0;
+  if (action == "/buttons/name") {
+    pendingId = idField.success ? idField.to<int>() : 0;
+    if (nameField.success) {
+      strncpy(pendingText, nameField.to<String>().c_str(), sizeof(pendingText) - 1);
+    }
+  } else if (action == "/horns") {
+    pendingId = trackField.success ? trackField.to<int>() : sirenTrack;
+    pendingNumber = volumeField.success ? volumeField.to<int>() : hornVolume;
+  } else if (action == "/test") {
+    pendingNumber = secondsField.success ? secondsField.to<int>() : 10;
+  } else if (action == "/updates") {
+    if (boardField.success) {
+      strncpy(pendingText, boardField.to<String>().c_str(), sizeof(pendingText) - 1);
+    }
+  }
+  pendingText[sizeof(pendingText) - 1] = '\0';
+  commandPending = true;
+  portEXIT_CRITICAL(&commandMux);
+}
+
+/*
+ * Renames a button, changes the horns, runs a test, or asks for an update
+ * that arrived while the phone was away from the station WiFi.
+ */
+void applyPendingCommand() {
+  if (!commandPending) {
+    return;
+  }
+  char action[32];
+  char text[32];
+  int id = 0;
+  int number = 0;
+  portENTER_CRITICAL(&commandMux);
+  strncpy(action, pendingAction, sizeof(action) - 1);
+  action[sizeof(action) - 1] = '\0';
+  strncpy(text, pendingText, sizeof(text) - 1);
+  text[sizeof(text) - 1] = '\0';
+  id = pendingId;
+  number = pendingNumber;
+  commandPending = false;
+  portEXIT_CRITICAL(&commandMux);
+  if (strcmp(action, "/buttons/name") == 0 && id >= 1 && id <= 5) {
+    copyLabel(buttonState[id - 1].name, sizeof(buttonState[id - 1].name), text);
+    stationPrefs.putString((String("name") + (id - 1)).c_str(), buttonState[id - 1].name);
+    stationDirty = true;
+  } else if (strcmp(action, "/horns") == 0) {
+    applyHornSettings(id, number);
+  } else if (strcmp(action, "/test") == 0) {
+    startHornTest(number);
+  } else if (strcmp(action, "/updates") == 0) {
+    if (phase != PHASE_IDLE) {
+      Serial.println("Ignored an update because the siren is sounding.");
+      return;
+    }
+    if (strcmp(text, "central") == 0) {
+      updateRequested = true;
+    } else if (strcmp(text, "speaker") == 0) {
+      sendControl(MSG_UPDATE, 0, 0);
+    }
+  }
+}
+
+/*
+ * Advertises pump-alarm.local once the station WiFi is up.
+ */
+void startPhoneLink() {
+  if (mdnsStarted) {
+    return;
+  }
+  if (MDNS.begin(MDNS_NAME)) {
+    mdnsStarted = true;
+    Serial.println("Phone can use pump-alarm.local.");
+  } else {
+    Serial.println("The local name pump-alarm.local did not start.");
+  }
+}
+
+/*
+ * The siren record the phone reads on the station WiFi.
+ */
+String alarmJson() {
+  const char *label = "Button";
+  if (alarmButtonId >= 1 && alarmButtonId <= 5) {
+    label = buttonState[alarmButtonId - 1].name;
+  }
+  uint64_t nowMs = epochMsOrZero();
+  uint64_t endsAtMs = 0;
+  if (nowMs != 0 && alarmActive) {
+    uint32_t remainingMs = 0;
+    if ((int32_t)(alarmEndsAtMs - millis()) > 0) {
+      remainingMs = alarmEndsAtMs - millis();
+    }
+    endsAtMs = nowMs + remainingMs;
+  }
+  String json = "{";
+  json += alarmActive ? "\"active\":true" : "\"active\":false";
+  json += ",\"buttonId\":" + String((int)alarmButtonId);
+  json += ",\"buttonLabel\":\"" + String(label) + "\"";
+  json += ",\"seq\":" + String((unsigned long)alarmSeq);
+  json += ",\"endsAt\":" + u64Text(endsAtMs);
+  json += startAck[0] ? ",\"speaker1Ok\":true" : ",\"speaker1Ok\":false";
+  json += startAck[1] ? ",\"speaker2Ok\":true" : ",\"speaker2Ok\":false";
+  json += "}";
+  return json;
+}
+
+/*
+ * Buttons, history, horns, and versions for the phone pages.
+ */
+String stationJson() {
+  String json = "{\"buttons\":[";
+  for (int index = 0; index < 5; index++) {
+    if (index > 0) {
+      json += ",";
+    }
+    json += "{\"id\":" + String(index + 1);
+    json += ",\"name\":\"" + String(buttonState[index].name) + "\"";
+    json += ",\"millivolts\":" + String(buttonState[index].millivolts);
+    json += ",\"lastPressMs\":" + u64Text(buttonState[index].lastPressEpoch);
+    json += "}";
+  }
+  json += "],\"history\":[";
+  bool firstHistory = true;
+  for (int index = 0; index < 16; index++) {
+    if (!historyRows[index].used) {
+      continue;
+    }
+    if (!firstHistory) {
+      json += ",";
+    }
+    firstHistory = false;
+    const char *name = "Button";
+    if (historyRows[index].buttonId >= 1 && historyRows[index].buttonId <= 5) {
+      name = buttonState[historyRows[index].buttonId - 1].name;
+    }
+    json += "{\"buttonId\":" + String((int)historyRows[index].buttonId);
+    json += ",\"buttonName\":\"" + String(name) + "\"";
+    json += ",\"pressedAt\":" + u64Text(historyRows[index].pressedAt);
+    json += ",\"stoppedAt\":" + u64Text(historyRows[index].stoppedAt);
+    json += ",\"stoppedBy\":\"" + String(historyRows[index].stoppedBy) + "\"}";
+  }
+  json += "],\"horns\":{\"sirenTrack\":" + String((int)sirenTrack);
+  json += ",\"volume\":" + String((int)hornVolume);
+  json += hornTesting ? ",\"testing\":true" : ",\"testing\":false";
+  json += ",\"tracks\":[";
+  for (int index = 0; index < trackCount; index++) {
+    if (index > 0) {
+      json += ",";
+    }
+    json += "{\"id\":" + String((int)trackTable[index].id);
+    json += ",\"name\":\"" + String(trackTable[index].name) + "\"}";
+  }
+  json += "]},\"versions\":[";
+  json += "{\"board\":\"app\",\"installed\":\"\",\"available\":\"" + availableApp + "\"},";
+  json += "{\"board\":\"central\",\"installed\":\"" + String(FIRMWARE_VERSION) + "\",\"available\":\"" + availableCentral + "\"},";
+  json += "{\"board\":\"speaker\",\"installed\":\"" + speakerInstalled[0] + "\",\"available\":\"" + availableSpeaker + "\"},";
+  json += "{\"board\":\"button\",\"installed\":\"\",\"available\":\"" + availableButton + "\"}";
+  json += "]}";
+  return json;
+}
+
+/*
+ * Serves the station pages on the local network.
+ */
+void handleStation() {
+  phoneServer.send(200, "application/json", stationJson());
+}
+
+/*
+ * Serves the siren the home screen is showing.
+ */
+void handleAlarm() {
+  phoneServer.send(200, "application/json", alarmJson());
+}
+
+/*
+ * Stops the sounding siren when the phone on the station WiFi asks.
+ * A stop for a different alarm is refused and not applied later.
+ */
+void handleStop() {
+  String body = phoneServer.arg("plain");
+  String seqText;
+  String who;
+  jsonStringField(body, "alarmSeq", seqText);
+  if (!jsonStringField(body, "by", who)) {
+    who = "phone";
+  }
+  uint32_t seq = (uint32_t)seqText.toInt();
+  if (phase == PHASE_RINGING && alarmActive && seq == alarmSeq && seq != 0) {
+    strncpy(stopByPending, who.c_str(), sizeof(stopByPending) - 1);
+    stopByPending[sizeof(stopByPending) - 1] = '\0';
+    beginStop("phone");
+    phoneServer.send(200, "text/plain", "ok");
+    return;
+  }
+  phoneServer.send(409, "text/plain", "That alarm is no longer sounding.");
+}
+
+/*
+ * Saves a new button name and shows it on the next siren.
+ */
+void handleRename() {
+  String body = phoneServer.arg("plain");
+  String idText;
+  String name;
+  jsonStringField(body, "id", idText);
+  jsonStringField(body, "name", name);
+  int id = idText.toInt();
+  if (id < 1 || id > 5 || name.length() == 0) {
+    phoneServer.send(400, "text/plain", "Enter a name for this button.");
+    return;
+  }
+  copyLabel(buttonState[id - 1].name, sizeof(buttonState[id - 1].name), name.c_str());
+  stationPrefs.putString((String("name") + (id - 1)).c_str(), buttonState[id - 1].name);
+  stationDirty = true;
+  phoneServer.send(200, "text/plain", "ok");
+}
+
+/*
+ * Saves the siren file and the loudness, then tells both horns.
+ */
+void handleHorns() {
+  String body = phoneServer.arg("plain");
+  String trackText;
+  String volumeText;
+  jsonStringField(body, "sirenTrack", trackText);
+  jsonStringField(body, "volume", volumeText);
+  applyHornSettings(trackText.toInt(), volumeText.toInt());
+  phoneServer.send(200, "text/plain", "ok");
+}
+
+/*
+ * Runs the ten-second test. A real siren is left running.
+ */
+void handleTest() {
+  if (!startHornTest(10)) {
+    phoneServer.send(409, "text/plain", "A real siren is sounding. The test waits until it is quiet.");
+    return;
+  }
+  phoneServer.send(200, "text/plain", "ok");
+}
+
+/*
+ * Asks the named board to install the published firmware. Nothing is
+ * replaced while the siren is sounding.
+ */
+void handleUpdateRequest() {
+  if (phase != PHASE_IDLE) {
+    phoneServer.send(409, "text/plain", "Wait until the siren is quiet.");
+    return;
+  }
+  String body = phoneServer.arg("plain");
+  String board;
+  jsonStringField(body, "board", board);
+  if (board == "central") {
+    updateRequested = true;
+    phoneServer.send(200, "text/plain", "ok");
+    return;
+  }
+  if (board == "speaker") {
+    sendControl(MSG_UPDATE, 0, 0);
+    phoneServer.send(200, "text/plain", "ok");
+    return;
+  }
+  if (board == "button") {
+    phoneServer.send(202, "text/plain", "Buttons update on their next wake, not during an alarm.");
+    return;
+  }
+  phoneServer.send(400, "text/plain", "Unknown board.");
+}
+
+/*
+ * Remembers where a horn is on the station WiFi so voice can be forwarded.
+ */
+void handleSpeakerHello() {
+  int id = phoneServer.arg("id").toInt();
+  if (id == 1 || id == 2) {
+    speakerIp[id - 1] = phoneServer.client().remoteIP();
+    String version = phoneServer.arg("version");
+    if (version.length() > 0) {
+      speakerInstalled[id - 1] = version;
+      stationDirty = true;
+    }
+  }
+  phoneServer.send(200, "text/plain", "ok");
+}
+
+/*
+ * Gives a horn the mp3 the phone just uploaded.
+ */
+void handleTrackDownload() {
+  int id = phoneServer.arg("id").toInt();
+  if (id < 2) {
+    id = trackCount;
+  }
+  char path[24];
+  snprintf(path, sizeof(path), "/track%d.mp3", id);
+  File file = LittleFS.open(path, "r");
+  if (!file) {
+    phoneServer.send(404, "text/plain", "That track is not on the central board.");
+    return;
+  }
+  phoneServer.streamFile(file, "application/octet-stream");
+  file.close();
+}
+
+/*
+ * Writes an uploaded mp3 straight to storage. The whole file is not held
+ * in memory, because a siren clip is larger than the spare RAM.
+ */
+void handleTrackUpload() {
+  HTTPUpload &upload = phoneServer.upload();
+  if (upload.status == UPLOAD_FILE_START) {
+    uploadBytes = 0;
+    uploadRejected = phase != PHASE_IDLE;
+    if (!uploadRejected) {
+      uploadFile = LittleFS.open("/pending.mp3", "w");
+      uploadRejected = !uploadFile;
+    }
+  } else if (upload.status == UPLOAD_FILE_WRITE) {
+    if (uploadRejected || !uploadFile) {
+      return;
+    }
+    uploadBytes += upload.currentSize;
+    if (uploadBytes > (size_t)MAX_TRACK_BYTES) {
+      uploadRejected = true;
+      return;
+    }
+    uploadFile.write(upload.buf, upload.currentSize);
+  } else if (upload.status == UPLOAD_FILE_END) {
+    if (uploadFile) {
+      uploadFile.close();
+    }
+  }
+}
+
+/*
+ * Keeps a finished upload as the next horn track and tells both horns
+ * to copy it onto their own cards.
+ */
+void handleTrackFinished() {
+  if (uploadRejected || uploadBytes == 0) {
+    LittleFS.remove("/pending.mp3");
+    phoneServer.send(413, "text/plain", "That track is too large, or the siren is sounding.");
+    return;
+  }
+  if (trackCount >= 8) {
+    LittleFS.remove("/pending.mp3");
+    phoneServer.send(507, "text/plain", "The horn already has eight tracks.");
+    return;
+  }
+  uint8_t id = (uint8_t)(trackCount + 1);
+  char path[24];
+  snprintf(path, sizeof(path), "/track%d.mp3", id);
+  LittleFS.remove(path);
+  if (!LittleFS.rename("/pending.mp3", path)) {
+    phoneServer.send(500, "text/plain", "The track could not be stored.");
+    return;
+  }
+  String name = phoneServer.arg("name");
+  if (name.length() == 0) {
+    name = String("Track ") + id;
+  }
+  trackTable[trackCount].id = id;
+  copyLabel(trackTable[trackCount].name, sizeof(trackTable[trackCount].name), name.c_str());
+  trackCount++;
+  saveTracks();
+  stationDirty = true;
+  sendControl(MSG_UPDATE, id, 1);
+  phoneServer.send(200, "text/plain", "ok");
+}
+
+/*
+ * Sends the phone microphone on to both horns. Voice is not put on ESP-NOW.
+ */
+void forwardVoice() {
+  int size = voiceIn.parsePacket();
+  if (size <= 0) {
+    return;
+  }
+  uint8_t buffer[1024];
+  if (size > (int)sizeof(buffer)) {
+    size = sizeof(buffer);
+  }
+  int amount = voiceIn.read(buffer, size);
+  if (amount <= 0) {
+    return;
+  }
+  for (int index = 0; index < 2; index++) {
+    if (speakerIp[index] == IPAddress(0, 0, 0, 0)) {
+      continue;
+    }
+    voiceOut.beginPacket(speakerIp[index], VOICE_OUT_PORT);
+    voiceOut.write(buffer, amount);
+    voiceOut.endPacket();
+  }
+}
+
+/*
+ * Writes the station pages to Firebase when they changed, so a phone that
+ * is away still sees button names, history, and cell voltage.
+ */
+void publishStationIfDirty() {
+  if (!stationDirty || WiFi.status() != WL_CONNECTED || !Firebase.ready()) {
+    return;
+  }
+  if ((millis() - lastCloudTryMs) < CLOUD_RETRY_MS) {
+    return;
+  }
+  FirebaseJson json;
+  json.setJsonData(stationJson());
+  if (Firebase.RTDB.setJSON(&cloudData, stationPath, &json)) {
+    stationDirty = false;
+  } else {
+    Serial.print("Station page update failed: ");
+    Serial.println(cloudData.errorReason());
+  }
+}
+
+/*
+ * Reads the GitHub list and, when the siren is quiet, replaces this board.
+ */
+void maybeInstallOwnUpdate() {
+  if (WiFi.status() != WL_CONNECTED) {
+    return;
+  }
+  bool due = lastUpdateCheckMs == 0 || (millis() - lastUpdateCheckMs) >= UPDATE_CHECK_MS;
+  if (!due && !updateRequested) {
+    return;
+  }
+  if (phase != PHASE_IDLE) {
+    return;
+  }
+  lastUpdateCheckMs = millis();
+  HTTPClient http;
+  if (!http.begin(UPDATE_MANIFEST_URL)) {
+    return;
+  }
+  int code = http.GET();
+  if (code != 200) {
+    http.end();
+    Serial.print("The update list answered ");
+    Serial.println(code);
+    return;
+  }
+  String body = http.getString();
+  http.end();
+  jsonStringField(body, "version", availableApp);
+  int centralAt = body.indexOf("\"central\"");
+  int speakerAt = body.indexOf("\"speaker\"");
+  int buttonAt = body.indexOf("\"button\"");
+  if (centralAt >= 0) {
+    jsonStringField(body.substring(centralAt), "version", availableCentral);
+  }
+  if (speakerAt >= 0) {
+    jsonStringField(body.substring(speakerAt), "version", availableSpeaker);
+  }
+  if (buttonAt >= 0) {
+    jsonStringField(body.substring(buttonAt), "version", availableButton);
+  }
+  stationDirty = true;
+  if (availableCentral.length() == 0 || availableCentral == FIRMWARE_VERSION) {
+    updateRequested = false;
+    return;
+  }
+  String binUrl;
+  if (centralAt < 0 || !jsonStringField(body.substring(centralAt), "bin", binUrl)) {
+    updateRequested = false;
+    return;
+  }
+  Serial.println("Installing the central board update.");
+  HTTPUpdate updater;
+  t_httpUpdate_return result = updater.update(binUrl);
+  if (result != HTTP_UPDATE_OK) {
+    Serial.print("Central update failed: ");
+    Serial.println(updater.getLastErrorString());
+    updateRequested = false;
+  }
+}
+
+/*
+ * Signs the coordinator into Firebase as the device account and subscribes
+ * to phone stop commands. Button labels and horn addresses are fixed here.
+ */
+void setup() {
+  pinMode(STATUS_LED_PIN, OUTPUT);
+  setStatusLed(false);
+  Serial.begin(115200);
+  delay(200);
+  Serial.println();
+  Serial.print("Central MAC: ");
+  Serial.println(WiFi.macAddress());
+  Serial.println("Copy that address into both the button sketch and the speaker sketch.");
+
+  speakerMacReady[0] = parseMac(SPEAKER_1_MAC, speakerMac[0]);
+  speakerMacReady[1] = parseMac(SPEAKER_2_MAC, speakerMac[1]);
+  if (!speakerMacReady[0] || !speakerMacReady[1]) {
+    Serial.println("Set SPEAKER_1_MAC and SPEAKER_2_MAC before relying on both horns.");
+  }
+
+  alarmPath = String("/stations/") + STATION_ID + "/alarm";
+  commandPath = String("/stations/") + STATION_ID + "/command";
+  stationPath = String("/stations/") + STATION_ID + "/station";
+
+  loadStationMemory();
+  phoneServer.on("/station", HTTP_GET, handleStation);
+  phoneServer.on("/alarm", HTTP_GET, handleAlarm);
+  phoneServer.on("/stop", HTTP_POST, handleStop);
+  phoneServer.on("/buttons/name", HTTP_POST, handleRename);
+  phoneServer.on("/horns", HTTP_POST, handleHorns);
+  phoneServer.on("/test", HTTP_POST, handleTest);
+  phoneServer.on("/updates", HTTP_POST, handleUpdateRequest);
+  phoneServer.on("/speakers", HTTP_GET, handleSpeakerHello);
+  phoneServer.on("/tracks/latest", HTTP_GET, handleTrackDownload);
+  phoneServer.on("/tracks", HTTP_POST, handleTrackFinished, handleTrackUpload);
+  phoneServer.begin();
+  voiceIn.begin(VOICE_IN_PORT);
+
+  startRadio(true);
+  WiFi.begin(WIFI_SSID, WIFI_PASSWORD);
+  configTime(0, 0, "pool.ntp.org", "time.nist.gov");
+
+  firebaseConfig.api_key = FIREBASE_API_KEY;
+  firebaseConfig.database_url = FIREBASE_DATABASE_URL;
+  firebaseConfig.token_status_callback = tokenStatusCallback;
+  auth.user.email = DEVICE_EMAIL;
+  auth.user.password = DEVICE_PASSWORD;
+  Firebase.begin(&firebaseConfig, &auth);
+  Firebase.reconnectWiFi(true);
+}
+
+/*
+ * Runs the siren clock first, then the phone link. Order matters: a slow
+ * cloud call must not be what decides whether the five minutes are over.
+ */
+void loop() {
+  serviceWifi();
+  phoneServer.handleClient();
+  forwardVoice();
+
+  AlarmPacket packet;
+  while (popPacket(&packet)) {
+    handlePacket(&packet);
+  }
+  applyPendingStop();
+  applyPendingCommand();
+  serviceAlarmClock();
+  serviceCloud();
+  publishStationIfDirty();
+  maybeInstallOwnUpdate();
+}

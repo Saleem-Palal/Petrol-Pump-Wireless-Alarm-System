@@ -1,0 +1,23 @@
+.dart_tool/
+build/
+android/.gradle/
+android/local.properties
+*.iml
+.idea/
+node_modules/
+
+# Build leftovers
+.kotlin/
+.cxx/
+.firebase/
+*.log
+
+# Private keys and passwords. Never save these in Git.
+.env
+.env.*
+*.jks
+*.keystore
+key.properties
+*service-account*.json
+*serviceAccount*.json
+*firebase-adminsdk*.json

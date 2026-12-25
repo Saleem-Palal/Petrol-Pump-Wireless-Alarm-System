@@ -1,0 +1,110 @@
+# Wiring and power
+
+One common ground runs through every board, the chargers, and the amplifiers. Do not power an ESP-01 from 5V.
+
+The station WiFi router must stay on channel 1. The buttons, the horns, and the central board all use that channel. If the router moves to another channel, the central board can still use the internet, but it will stop hearing the buttons. The central serial monitor prints a warning when that happens.
+
+## Button node (ESP-01) — build five
+
+Parts for each node: ESP-01, push button, 1100 mAh LiPo, TP4056 module with battery protection, and a 3.3V buck with very low idle current. A buck that draws several milliamps while idle will empty the cell while the ESP-01 is asleep.
+
+Power path:
+
+1. LiPo to the TP4056 battery pads.
+2. Protected battery output to the buck input.
+3. Buck 3.3V to ESP-01 VCC. Buck ground to ESP-01 GND.
+4. Charge only from the TP4056 USB input. Do not feed the ESP-01 from the charger 5V pin.
+
+ESP-01 boot pins. Each pull-up is 10k to 3.3V:
+
+- CH_PD pulled up.
+- GPIO0 pulled up. GPIO0 is grounded only while flashing a new sketch.
+- GPIO2 pulled up. Also connect GPIO2 through 10k to the base of a 2N3904. Emitter to ground. LED and a 330 ohm resistor from 3.3V to the collector. The LED is on while the board is sending. GPIO2 itself must stay high at boot, which is why the LED is not wired straight to the pin.
+- RST pulled up with 10k.
+
+Button wake. The ESP-01 does not bring GPIO16 out, so it cannot wake itself on a timer. The button resets the chip instead:
+
+- 10 µF capacitor in series with 100 ohm, from RST to one side of the button.
+- Other side of the button to ground.
+
+A press, even a long one, only pulses reset. The sketch sends the alarm and sleeps until the next press. Hold the button for about half a second the first time so the pulse is clean.
+
+Cell reading. The ESP-01 header does not bring out a second analog pin, and the sketch must not be built with `ADC_MODE(ADC_VCC)` because that reads the regulated 3.3 V rail.
+
+- From the LiPo positive, before the buck, place 320k to the ESP-01 A0 pin and 100k from A0 to ground.
+- A full cell at 4.2 V then puts 1.0 V on A0, which is the most that pin can accept. Do not leave the divider out.
+- Each press sends that voltage with the alarm. The phone turns it into a coarse percent and warns when it falls under about 3.5 V.
+
+Daily voltage check. This only works after a small solder on the module itself, because GPIO16 is on the chip and not on the 8-pin header:
+
+- Tie GPIO16 to RST.
+- The sketch then wakes once an hour, and after a day it sends the voltage without starting the siren.
+- Without that wire, the phone learns the voltage only at the next press.
+
+Service update. A normal press never joins WiFi.
+
+- Pull GPIO3 (RX) up with 10k to 3.3 V.
+- Also wire the push button to GPIO3, so holding the button after the reset pulse keeps GPIO3 low.
+- A held button sends the voltage and then checks GitHub. The new image is installed only when it fits in the 1 MB flash.
+- Put the station WiFi name and password in the button sketch. They are used only for this wake.
+
+Flash an ESP-01 with a 3.3V USB-serial adapter only. Tie GPIO0 to ground, reset the board, then upload. Board setting: Generic ESP8266 Module, 1MB flash, Flash Mode DIO, 80 MHz, upload speed 115200. Set `NODE_ID` to 1, 2, 3, 4, or 5 before each upload.
+
+## Central board (ESP32)
+
+An ESP32 dev board on the station WiFi. USB power is enough. The onboard LED on GPIO2 lights while the siren is active. Keep the antenna away from metal.
+
+The phone on that same WiFi uses `pump-alarm.local`. The board serves the siren, the button list, history, horn settings, and new tracks. Voice from the phone arrives on UDP port 4210 and is forwarded to both horns. Flash the board with a partition scheme that includes LittleFS (Default 4MB with spiffs, or any scheme with a LittleFS or SPIFFS partition) so an uploaded clip can be stored. Keep clips under about 180 KB.
+
+Copy the MAC address from the serial monitor at 115200 baud into the button sketch and the speaker sketch.
+
+## Speaker node (ESP32 + DFPlayer + TPA3116) — build two
+
+12V SMPS feeds the TPA3116 power input directly. From that same 12V:
+
+- One buck to 5V for the DFPlayer Mini VCC.
+- One buck to 5V into the ESP32 dev board VIN, or 3.3V into a bare module's 3.3V pin.
+- Tie every ground together: SMPS, both bucks, ESP32, DFPlayer, and amplifier.
+
+DFPlayer serial, 9600 baud:
+
+- ESP32 GPIO17 (TX) to DFPlayer RX through a 1k resistor.
+- DFPlayer TX to ESP32 GPIO16 (RX) through a divider: 1k from DFPlayer TX to GPIO16, and 2k from GPIO16 to ground. The module TX is 5V and must not land directly on the ESP32 pin.
+
+Audio:
+
+- Use DFPlayer DAC_L (line out) into the TPA3116 input. Do not use SPK1 or SPK2. Those pins are the small onboard amp and will distort a 70W horn.
+- ESP32 GPIO5 to the TPA3116 shutdown / mute pin. The sketch drives it high to play and low to shut the amp up. If your module is inverted, set `AMP_ON_LEVEL_HIGH` to false in the speaker sketch.
+
+microSD for the DFPlayer, FAT32, file in the root of the card named exactly `0001.mp3`. Not in a folder. The horn loops that file for track 1.
+
+A second microSD module belongs to the ESP32, not to the DFPlayer. New tracks from the phone are stored here and played by the ESP32. Wire it SPI:
+
+- CS to GPIO15
+- SCK to GPIO18
+- MISO to GPIO19
+- MOSI to GPIO23
+- 3.3 V and ground to the ESP32
+
+The DFPlayer card can keep `0001.mp3` until those files are copied. The phone cannot write the DFPlayer's private card.
+
+Audio mix into the TPA3116 input. Three sources share the amplifier through resistors. Do not tie the digital pins together.
+
+- DFPlayer DAC_L through 10k
+- ESP32 GPIO25, the live-voice DAC, through 10k
+- A PCM5102 (or similar I2S DAC) analog output through 10k
+- Join the three resistor tails, then 10k to ground, and take that junction to the TPA3116 input
+
+I2S from the ESP32 to the PCM5102:
+
+- BCLK GPIO26
+- LRC GPIO27
+- DOUT GPIO22
+
+GPIO25 is only the 8-bit voice DAC. It is not the I2S data pin. While someone is talking, the file player pauses and the voice DAC feeds the same amplifier.
+
+Both horns join the station WiFi, on channel 1, so they can receive voice, new tracks, and firmware. They still hear alarms over ESP-NOW when the router is on that channel.
+
+Set `SPEAKER_ID` to 1, upload, copy the MAC from serial, then set `SPEAKER_ID` to 2 and do it again. Paste both addresses into the central sketch.
+
+Volume in the sketch starts at 20 out of 30. The phone can change it later. Raise it only after a quiet test. The horn is loud.

@@ -1,0 +1,149 @@
+import 'package:flutter/material.dart';
+import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:petrol_pump_alarm/core/widgets/station_drawer.dart';
+import 'package:petrol_pump_alarm/features/alarm/data/alarm_message_service.dart';
+import 'package:petrol_pump_alarm/features/alarm/presentation/alarm_controller.dart';
+import 'package:petrol_pump_alarm/features/alarm/presentation/alarm_page.dart';
+import 'package:petrol_pump_alarm/features/station/domain/station_models.dart';
+import 'package:petrol_pump_alarm/features/station/presentation/pages/buttons_page.dart';
+import 'package:petrol_pump_alarm/features/station/presentation/pages/connection_page.dart';
+import 'package:petrol_pump_alarm/features/station/presentation/pages/history_page.dart';
+import 'package:petrol_pump_alarm/features/station/presentation/pages/horns_page.dart';
+import 'package:petrol_pump_alarm/features/station/presentation/pages/updates_page.dart';
+import 'package:petrol_pump_alarm/features/station/presentation/pages/voice_page.dart';
+import 'package:petrol_pump_alarm/features/station/presentation/station_controller.dart';
+
+/// The station frame: drawer, expandable header, and the open page.
+class StationShell extends ConsumerWidget {
+  const StationShell({super.key});
+
+  @override
+  Widget build(BuildContext context, WidgetRef ref) {
+    final StationSection section = ref.watch(stationSectionProvider);
+    return Scaffold(
+      drawer: const StationDrawer(),
+      body: SafeArea(
+        child: Center(
+          child: ConstrainedBox(
+            constraints: const BoxConstraints(maxWidth: 520),
+            child: CustomScrollView(
+              slivers: <Widget>[
+                const StationSliverBar(),
+                SliverPadding(
+                  padding: const EdgeInsets.fromLTRB(24, 8, 24, 32),
+                  sliver: SliverToBoxAdapter(child: _page(section)),
+                ),
+              ],
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+
+  /// The body for the drawer selection.
+  Widget _page(StationSection section) {
+    switch (section) {
+      case StationSection.station:
+        return const AlarmPage();
+      case StationSection.buttons:
+        return const ButtonsPage();
+      case StationSection.history:
+        return const HistoryPage();
+      case StationSection.horns:
+        return const HornsPage();
+      case StationSection.voice:
+        return const VoicePage();
+      case StationSection.connection:
+        return const ConnectionPage();
+      case StationSection.updates:
+        return const UpdatesPage();
+    }
+  }
+}
+
+/// The expandable station header. It shrinks to the title as the page scrolls.
+class StationSliverBar extends ConsumerWidget {
+  const StationSliverBar({super.key});
+
+  @override
+  Widget build(BuildContext context, WidgetRef ref) {
+    final bool active = ref.watch(
+      alarmControllerProvider.select((AlarmViewState state) => state.alarm.active),
+    );
+    final StationLink? link = ref
+        .watch(stationLinkProvider)
+        .valueOrNull;
+    final ColorScheme scheme = Theme.of(context).colorScheme;
+    final String linkLabel = link?.label ?? 'Offline';
+    return SliverAppBar(
+      pinned: true,
+      expandedHeight: 168,
+      flexibleSpace: FlexibleSpaceBar(
+        title: const Text('Pump alarm'),
+        background: Padding(
+          padding: const EdgeInsets.fromLTRB(72, 28, 24, 48),
+          child: Align(
+            alignment: Alignment.bottomLeft,
+            child: Wrap(
+              spacing: 8,
+              runSpacing: 8,
+              children: <Widget>[
+                Chip(
+                  label: const Text('Petrol 1'),
+                  backgroundColor: scheme.surfaceContainerHighest,
+                  labelStyle: TextStyle(color: scheme.onSurface),
+                ),
+                Chip(
+                  label: Text(linkLabel),
+                  backgroundColor: scheme.secondaryContainer,
+                  labelStyle: TextStyle(color: scheme.onSecondaryContainer),
+                ),
+                Chip(
+                  label: Text(active ? 'Alarm' : 'Quiet'),
+                  backgroundColor: active ? scheme.errorContainer : scheme.primaryContainer,
+                  labelStyle: TextStyle(
+                    color: active ? scheme.onErrorContainer : scheme.onPrimaryContainer,
+                  ),
+                ),
+              ],
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+/// Watches button cells and warns once when one first drops under the line.
+class LowCellWatcher extends ConsumerStatefulWidget {
+  const LowCellWatcher({super.key});
+
+  @override
+  ConsumerState<LowCellWatcher> createState() => _LowCellWatcherState();
+}
+
+class _LowCellWatcherState extends ConsumerState<LowCellWatcher> {
+  final Set<int> _warned = <int>{};
+
+  @override
+  Widget build(BuildContext context) {
+    ref.listen(stationButtonsProvider, (
+      AsyncValue<List<ButtonNode>>? previous,
+      AsyncValue<List<ButtonNode>> next,
+    ) {
+      final List<ButtonNode> buttons = next.valueOrNull ?? const <ButtonNode>[];
+      for (final ButtonNode button in buttons) {
+        if (!cellIsLow(button.millivolts) || _warned.contains(button.id)) {
+          continue;
+        }
+        _warned.add(button.id);
+        AlarmMessageService.showText(
+          'Button battery low',
+          '${button.name} is about to go flat.',
+        );
+      }
+    });
+    return const SizedBox.shrink();
+  }
+}

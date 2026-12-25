@@ -1,0 +1,83 @@
+import 'package:flutter/material.dart';
+import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:petrol_pump_alarm/features/auth/presentation/auth_controller.dart';
+
+/// Which station page the drawer has open.
+enum StationSection {
+  station,
+  buttons,
+  history,
+  horns,
+  voice,
+  connection,
+  updates,
+}
+
+/// The page the drawer last chose.
+final StateProvider<StationSection> stationSectionProvider =
+    StateProvider<StationSection>((Ref ref) => StationSection.station);
+
+/// The side menu shared by every station page.
+class StationDrawer extends ConsumerWidget {
+  const StationDrawer({super.key});
+
+  @override
+  Widget build(BuildContext context, WidgetRef ref) {
+    final StationSection current = ref.watch(stationSectionProvider);
+    return NavigationDrawer(
+      selectedIndex: current.index,
+      onDestinationSelected: (int index) {
+        ref.read(stationSectionProvider.notifier).state =
+            StationSection.values[index];
+        Navigator.of(context).pop();
+      },
+      children: <Widget>[
+        const Padding(
+          padding: EdgeInsets.fromLTRB(28, 24, 28, 8),
+          child: Text('Pump alarm'),
+        ),
+        const NavigationDrawerDestination(
+          icon: Icon(Icons.campaign_outlined),
+          selectedIcon: Icon(Icons.campaign),
+          label: Text('Station'),
+        ),
+        const NavigationDrawerDestination(
+          icon: Icon(Icons.sensors_outlined),
+          selectedIcon: Icon(Icons.sensors),
+          label: Text('Buttons'),
+        ),
+        const NavigationDrawerDestination(
+          icon: Icon(Icons.history),
+          label: Text('History'),
+        ),
+        const NavigationDrawerDestination(
+          icon: Icon(Icons.volume_up_outlined),
+          selectedIcon: Icon(Icons.volume_up),
+          label: Text('Horns'),
+        ),
+        const NavigationDrawerDestination(
+          icon: Icon(Icons.mic_none),
+          selectedIcon: Icon(Icons.mic),
+          label: Text('Voice'),
+        ),
+        const NavigationDrawerDestination(
+          icon: Icon(Icons.wifi),
+          label: Text('Connection'),
+        ),
+        const NavigationDrawerDestination(
+          icon: Icon(Icons.system_update_alt),
+          label: Text('Updates'),
+        ),
+        const Padding(padding: EdgeInsets.symmetric(horizontal: 28), child: Divider()),
+        ListTile(
+          leading: const Icon(Icons.logout),
+          title: const Text('Sign out'),
+          onTap: () {
+            Navigator.of(context).pop();
+            ref.read(authControllerProvider.notifier).signOut();
+          },
+        ),
+      ],
+    );
+  }
+}

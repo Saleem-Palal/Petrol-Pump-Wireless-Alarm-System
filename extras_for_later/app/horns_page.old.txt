@@ -1,0 +1,157 @@
+import 'dart:io';
+
+import 'package:file_picker/file_picker.dart';
+import 'package:flutter/material.dart';
+import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:petrol_pump_alarm/features/station/data/station_repository.dart';
+import 'package:petrol_pump_alarm/features/station/domain/station_models.dart';
+import 'package:petrol_pump_alarm/features/station/presentation/station_controller.dart';
+
+/// Chooses the siren file, the volume, a short test, and a new track.
+class HornsPage extends ConsumerWidget {
+  const HornsPage({super.key});
+
+  /// Sends a new mp3 to the station.
+  Future<void> _addTrack(WidgetRef ref) async {
+    final FilePickerResult? picked = await FilePicker.platform.pickFiles(
+      type: FileType.custom,
+      allowedExtensions: <String>['mp3'],
+      withData: true,
+    );
+    if (picked == null || picked.files.isEmpty) {
+      return;
+    }
+    final PlatformFile file = picked.files.single;
+    final String? path = file.path;
+    final List<int> bytes = file.bytes ??
+        (path == null ? <int>[] : await File(path).readAsBytes());
+    await ref.read(stationCommandsProvider.notifier).run(
+      (StationRepository repository) => repository.addTrack(file.name, bytes),
+    );
+  }
+
+  @override
+  Widget build(BuildContext context, WidgetRef ref) {
+    final AsyncValue<HornSettings> horns = ref.watch(stationHornsProvider);
+    final bool busy = ref.watch(
+      stationCommandsProvider.select((StationCommandState state) => state.busy),
+    );
+    final String? error = ref.watch(
+      stationCommandsProvider.select((StationCommandState state) => state.error),
+    );
+    return horns.when(
+      data: (HornSettings settings) {
+        return Column(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: <Widget>[
+            Text('Siren track', style: Theme.of(context).textTheme.titleMedium),
+            RadioGroup<int>(
+              groupValue: settings.sirenTrackId,
+              onChanged: (int? id) {
+                if (busy || id == null) {
+                  return;
+                }
+                ref.read(stationCommandsProvider.notifier).run(
+                  (StationRepository repository) => repository.setSirenTrack(id),
+                );
+              },
+              child: Column(
+                children: <Widget>[
+                  for (final HornTrack track in settings.tracks)
+                    RadioListTile<int>(
+                      value: track.id,
+                      title: Text(track.name),
+                      enabled: !busy,
+                    ),
+                ],
+              ),
+            ),
+            const SizedBox(height: 8),
+            VolumeSlider(volume: settings.volume, enabled: !busy),
+            if (settings.testing)
+              const Padding(
+                padding: EdgeInsets.only(bottom: 12),
+                child: Text('Test is sounding.'),
+              ),
+            OutlinedButton(
+              onPressed: busy
+                  ? null
+                  : () {
+                      ref.read(stationCommandsProvider.notifier).run(
+                        (StationRepository repository) => repository.testHorn(),
+                      );
+                    },
+              child: const Text('Test horn for 10 seconds'),
+            ),
+            const SizedBox(height: 12),
+            FilledButton(
+              onPressed: busy ? null : () => _addTrack(ref),
+              child: const Text('Add or replace a track'),
+            ),
+            if (error != null)
+              Padding(
+                padding: const EdgeInsets.only(top: 12),
+                child: Text(
+                  error,
+                  style: TextStyle(color: Theme.of(context).colorScheme.error),
+                ),
+              ),
+          ],
+        );
+      },
+      loading: () => const LinearProgressIndicator(),
+      error: (Object error, StackTrace stackTrace) => Text('$error'),
+    );
+  }
+}
+
+/// The horn loudness control. It sends one change when the finger lifts,
+/// so dragging does not fire a command on every step.
+class VolumeSlider extends ConsumerStatefulWidget {
+  const VolumeSlider({required this.volume, required this.enabled, super.key});
+
+  final int volume;
+  final bool enabled;
+
+  @override
+  ConsumerState<VolumeSlider> createState() => _VolumeSliderState();
+}
+
+class _VolumeSliderState extends ConsumerState<VolumeSlider> {
+  int? _dragging;
+
+  /// Sends the chosen loudness once the drag is finished.
+  Future<void> _commit(double value) async {
+    setState(() {
+      _dragging = null;
+    });
+    await ref.read(stationCommandsProvider.notifier).run(
+      (StationRepository repository) => repository.setVolume(value.round()),
+    );
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final int shown = _dragging ?? widget.volume;
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: <Widget>[
+        Text('Volume $shown'),
+        Slider(
+          value: shown.clamp(0, 30).toDouble(),
+          max: 30,
+          divisions: 30,
+          label: '$shown',
+          onChanged: widget.enabled
+              ? (double value) {
+                  setState(() {
+                    _dragging = value.round();
+                  });
+                }
+              : null,
+          onChangeEnd: widget.enabled ? _commit : null,
+        ),
+      ],
+    );
+  }
+}

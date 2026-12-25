@@ -1,0 +1,403 @@
+/*
+ * Petrol pump panic button (ESP-01).
+ *
+ * One sketch covers all five buttons. Set NODE_ID to 1, 2, 3, 4, or 5
+ * before uploading to that node. A short press resets the board, this
+ * sketch tells the central board which button was pressed, then the board
+ * sleeps so the battery lasts.
+ *
+ * The cell is measured on the analog pin through a divider. A daily wake
+ * sends that voltage without starting the siren, but only if GPIO16 is
+ * soldered to RST. Holding the button (GPIO3 held low) is the service
+ * wake: voltage, then a firmware update if one fits. A normal press never
+ * joins WiFi and never updates.
+ *
+ * Board: Generic ESP8266 Module, 1MB flash, Flash Mode DIO, 80 MHz.
+ * Paste CENTRAL_MAC from the central board's serial monitor.
+ * Do not enable ADC_MODE(ADC_VCC). That reads the 3.3 V rail, not the cell.
+ *
+ * PACKET LAYOUT — keep this block identical in all three sketches.
+ */
+
+static const uint8_t ALARM_PROTOCOL_VERSION = 2;
+static const uint8_t MSG_ALARM_START = 1;
+static const uint8_t MSG_ALARM_STOP = 2;
+static const uint8_t MSG_ACK = 3;
+static const uint8_t MSG_SETTINGS = 4;
+static const uint8_t MSG_TEST = 5;
+static const uint8_t MSG_STATUS = 6;
+static const uint8_t MSG_UPDATE = 7;
+static const uint8_t MSG_SETTINGS_ACK = 8;
+static const uint8_t ESPNOW_CHANNEL = 1;
+static const uint32_t ALARM_TOKEN = 0xA5C3F17EUL;
+static const uint16_t ALARM_DURATION_SEC = 300;
+static const uint16_t LOW_CELL_MV = 3500;
+
+typedef struct __attribute__((packed)) {
+  uint8_t version;
+  uint8_t type;
+  uint8_t nodeId;
+  uint8_t reserved;
+  uint32_t token;
+  uint32_t seq;
+  uint16_t durationSec;
+  uint16_t millivolts;
+} AlarmPacket;
+
+static_assert(sizeof(AlarmPacket) == 16, "Alarm packet size drifted");
+
+// ---- Per-button settings. Change NODE_ID for each of the five boards. ----
+static const uint8_t NODE_ID = 1;
+static const char *CENTRAL_MAC = "FF:FF:FF:FF:FF:FF";
+static const char *WIFI_SSID = "STATION_WIFI";
+static const char *WIFI_PASSWORD = "CHANGE_ME";
+static const char *UPDATE_MANIFEST_URL =
+    "https://github.com/placeholder/petrol-pump-alarm/releases/latest/download/manifest.json";
+static const char *FIRMWARE_VERSION = "1.0.0";
+static const int SEND_ATTEMPTS = 5;
+static const int STATUS_LED_PIN = 2;
+static const int SERVICE_PIN = 3;
+static const uint32_t MAX_BUTTON_IMAGE_BYTES = 900000;
+static const uint16_t CHUNKS_PER_DAY = 24;
+static const uint64_t SLEEP_CHUNK_US = 60ULL * 60ULL * 1000000ULL;
+
+#include <ESP8266WiFi.h>
+#include <ESP8266HTTPClient.h>
+#include <ESP8266httpUpdate.h>
+#include <WiFiClientSecure.h>
+#include <espnow.h>
+
+extern "C" {
+#include <user_interface.h>
+}
+
+struct RtcRemember {
+  uint32_t magic;
+  uint16_t chunksLeft;
+};
+
+static const uint32_t RTC_MAGIC = 0xA5C3F17EUL;
+
+bool sendFinished = false;
+bool sendWasHeard = false;
+
+/*
+ * The radio calls this after each attempt. The button waits for it so it
+ * does not go back to sleep before the central board has had a chance to
+ * hear the press.
+ */
+void onSendFinished(uint8_t *mac, uint8_t status) {
+  (void)mac;
+  sendWasHeard = (status == 0);
+  sendFinished = true;
+}
+
+/*
+ * Turns a MAC copied from the serial monitor into the six bytes ESP-NOW
+ * needs. A blank or all-zero address is rejected so a forgotten setting
+ * cannot shout an alarm at the wrong radio.
+ */
+bool parseMac(const char *text, uint8_t out[6]) {
+  unsigned int byte0 = 0;
+  unsigned int byte1 = 0;
+  unsigned int byte2 = 0;
+  unsigned int byte3 = 0;
+  unsigned int byte4 = 0;
+  unsigned int byte5 = 0;
+  if (text == nullptr) {
+    return false;
+  }
+  int count = sscanf(text, "%x:%x:%x:%x:%x:%x", &byte0, &byte1, &byte2, &byte3, &byte4, &byte5);
+  if (count != 6) {
+    return false;
+  }
+  unsigned int bytes[6] = {byte0, byte1, byte2, byte3, byte4, byte5};
+  bool anySet = false;
+  for (int index = 0; index < 6; index++) {
+    if (bytes[index] > 255) {
+      return false;
+    }
+    out[index] = (uint8_t)bytes[index];
+    if (out[index] != 0x00 && out[index] != 0xFF) {
+      anySet = true;
+    }
+  }
+  return anySet;
+}
+
+/*
+ * Reads the LiPo through the divider on A0. 4.2 V at the cell is 1.0 V at
+ * the pin, which is the highest voltage this pin can take.
+ */
+uint16_t readCellMillivolts() {
+  int raw = analogRead(A0);
+  if (raw < 0) {
+    raw = 0;
+  }
+  long scaled = ((long)raw * 4200L) / 1024L;
+  if (scaled < 0) {
+    scaled = 0;
+  }
+  if (scaled > 65535L) {
+    scaled = 65535L;
+  }
+  return (uint16_t)scaled;
+}
+
+/*
+ * Builds one radio message. The same sequence number is reused on every
+ * retry so the central board counts one press, not five.
+ */
+AlarmPacket makePacket(uint8_t type, uint16_t millivolts) {
+  AlarmPacket packet = {};
+  uint32_t seq = micros() ^ ((uint32_t)NODE_ID * 0x9E3779B9UL) ^ ESP.getChipId();
+  seq &= 0x7FFFFFFFUL;
+  if (seq == 0) {
+    seq = 1;
+  }
+  packet.version = ALARM_PROTOCOL_VERSION;
+  packet.type = type;
+  packet.nodeId = NODE_ID;
+  packet.reserved = 0;
+  packet.token = ALARM_TOKEN;
+  packet.seq = seq;
+  packet.durationSec = (type == MSG_ALARM_START) ? ALARM_DURATION_SEC : 0;
+  packet.millivolts = millivolts;
+  return packet;
+}
+
+/*
+ * Sends the message a few times on the station channel, then stops. Extra
+ * copies cover a single lost radio packet. The sequence number stays the same.
+ */
+bool announce(const uint8_t centralMac[6], const AlarmPacket *packet) {
+  bool heard = false;
+  for (int attempt = 0; attempt < SEND_ATTEMPTS; attempt++) {
+    sendFinished = false;
+    sendWasHeard = false;
+    esp_now_send((uint8_t *)centralMac, (uint8_t *)packet, sizeof(AlarmPacket));
+    uint32_t started = millis();
+    while (!sendFinished && (millis() - started) < 100) {
+      delay(1);
+    }
+    if (sendWasHeard) {
+      heard = true;
+    }
+    delay(30);
+  }
+  return heard;
+}
+
+/*
+ * Remembers how many hour-long sleeps are left before the next voltage
+ * report. The RTC keeps this while the chip is asleep.
+ */
+void writeRtc(uint16_t chunksLeft) {
+  RtcRemember data;
+  data.magic = RTC_MAGIC;
+  data.chunksLeft = chunksLeft;
+  system_rtc_mem_write(64, &data, sizeof(data));
+}
+
+/*
+ * Reads the sleep countdown. A blank memory means a full day is still ahead.
+ */
+uint16_t readChunksLeft() {
+  RtcRemember data;
+  system_rtc_mem_read(64, &data, sizeof(data));
+  if (data.magic != RTC_MAGIC || data.chunksLeft > CHUNKS_PER_DAY) {
+    return CHUNKS_PER_DAY;
+  }
+  return data.chunksLeft;
+}
+
+/*
+ * Finds one value inside a board's section of the GitHub manifest.
+ * A missing value means this button must stay on the firmware it has.
+ */
+bool manifestField(const String &json, const char *board, const char *field, String &out) {
+  String boardKey = String("\"") + board + "\"";
+  int boardAt = json.indexOf(boardKey);
+  if (boardAt < 0) {
+    return false;
+  }
+  int end = json.indexOf('}', boardAt);
+  if (end < 0) {
+    return false;
+  }
+  String slice = json.substring(boardAt, end);
+  String fieldKey = String("\"") + field + "\"";
+  int fieldAt = slice.indexOf(fieldKey);
+  if (fieldAt < 0) {
+    return false;
+  }
+  int colon = slice.indexOf(':', fieldAt);
+  if (colon < 0) {
+    return false;
+  }
+  int first = colon + 1;
+  while (first < (int)slice.length() && (slice[first] == ' ' || slice[first] == '"')) {
+    first++;
+  }
+  int last = first;
+  while (last < (int)slice.length() && slice[last] != '"' && slice[last] != ',' && slice[last] != '}') {
+    last++;
+  }
+  out = slice.substring(first, last);
+  out.trim();
+  return out.length() > 0;
+}
+
+/*
+ * Joins the station WiFi and installs a newer button image only when the
+ * published file fits in the 1 MB flash. A press that starts the siren
+ * never calls this.
+ */
+void tryFirmwareUpdate() {
+  Serial.println("Checking GitHub for a button update.");
+  WiFi.persistent(false);
+  WiFi.mode(WIFI_STA);
+  WiFi.begin(WIFI_SSID, WIFI_PASSWORD);
+  uint32_t started = millis();
+  while (WiFi.status() != WL_CONNECTED && (millis() - started) < 12000) {
+    delay(100);
+  }
+  if (WiFi.status() != WL_CONNECTED) {
+    Serial.println("Station WiFi did not answer. Keeping this firmware.");
+    return;
+  }
+  WiFiClientSecure client;
+  client.setInsecure();
+  HTTPClient http;
+  http.setFollowRedirects(HTTPC_STRICT_FOLLOW_REDIRECTS);
+  if (!http.begin(client, UPDATE_MANIFEST_URL)) {
+    Serial.println("The update list could not be opened.");
+    return;
+  }
+  int code = http.GET();
+  if (code != 200) {
+    Serial.print("The update list answered ");
+    Serial.println(code);
+    http.end();
+    return;
+  }
+  String body = http.getString();
+  http.end();
+
+  String version;
+  String url;
+  String sizeText;
+  if (!manifestField(body, "button", "version", version) || version == FIRMWARE_VERSION) {
+    Serial.println("This button is already on the published firmware.");
+    return;
+  }
+  if (!manifestField(body, "button", "bin", url)) {
+    Serial.println("The update list has no button file.");
+    return;
+  }
+  if (!manifestField(body, "button", "bytes", sizeText)) {
+    Serial.println("The update list did not say how big the button file is. Skipping it.");
+    return;
+  }
+  long bytes = sizeText.toInt();
+  if (bytes <= 0 || (uint32_t)bytes > MAX_BUTTON_IMAGE_BYTES) {
+    Serial.println("The new button firmware does not fit the 1 MB flash. Staying on this version.");
+    return;
+  }
+  Serial.println("Installing the button update.");
+  ESPhttpUpdate.setFollowRedirects(HTTPC_STRICT_FOLLOW_REDIRECTS);
+  t_httpUpdate_return result = ESPhttpUpdate.update(client, url, FIRMWARE_VERSION);
+  if (result != HTTP_UPDATE_OK) {
+    Serial.print("Button update failed: ");
+    Serial.println(ESPhttpUpdate.getLastErrorString());
+  }
+}
+
+/*
+ * Parks the button until the next press or the next hour of the daily
+ * wait. The timer only wakes the chip when GPIO16 is tied to RST.
+ */
+void sleepUntilNextWake(uint16_t chunksLeft) {
+  digitalWrite(STATUS_LED_PIN, LOW);
+  writeRtc(chunksLeft);
+  Serial.flush();
+  ESP.deepSleep(SLEEP_CHUNK_US);
+}
+
+/*
+ * Boots the radio on the fixed station channel. WiFi is joined only for a
+ * service wake, after the voltage has already been sent.
+ */
+void setup() {
+  pinMode(STATUS_LED_PIN, OUTPUT);
+  digitalWrite(STATUS_LED_PIN, HIGH);
+  pinMode(SERVICE_PIN, INPUT_PULLUP);
+  delay(300);
+  bool held = digitalRead(SERVICE_PIN) == LOW;
+  String reason = ESP.getResetReason();
+  bool timerWake = reason == "Deep-Sleep Wake";
+
+  Serial.begin(115200);
+  Serial.println();
+  Serial.print("Button node ");
+  Serial.println(NODE_ID);
+  uint16_t millivolts = readCellMillivolts();
+  Serial.print("Cell mV: ");
+  Serial.println(millivolts);
+  if (millivolts > 0 && millivolts < LOW_CELL_MV) {
+    Serial.println("Cell is low.");
+  }
+
+  if (NODE_ID < 1 || NODE_ID > 5) {
+    Serial.println("Set NODE_ID to a number from 1 to 5.");
+    sleepUntilNextWake(CHUNKS_PER_DAY);
+  }
+
+  if (timerWake && !held) {
+    uint16_t chunksLeft = readChunksLeft();
+    if (chunksLeft > 1) {
+      Serial.println("Daily wait is not finished. Sleeping again.");
+      sleepUntilNextWake((uint16_t)(chunksLeft - 1));
+    }
+  }
+
+  uint8_t centralMac[6] = {0, 0, 0, 0, 0, 0};
+  if (!parseMac(CENTRAL_MAC, centralMac)) {
+    Serial.println("Set CENTRAL_MAC to the central board address.");
+    sleepUntilNextWake(CHUNKS_PER_DAY);
+  }
+
+  WiFi.persistent(false);
+  WiFi.mode(WIFI_STA);
+  WiFi.disconnect();
+  delay(20);
+  wifi_set_channel(ESPNOW_CHANNEL);
+
+  if (esp_now_init() != 0) {
+    Serial.println("Radio failed to start.");
+    sleepUntilNextWake(CHUNKS_PER_DAY);
+  }
+  esp_now_set_self_role(ESP_NOW_ROLE_CONTROLLER);
+  esp_now_register_send_cb(onSendFinished);
+  if (esp_now_add_peer((uint8_t *)centralMac, ESP_NOW_ROLE_SLAVE, ESPNOW_CHANNEL, NULL, 0) != 0) {
+    Serial.println("Could not address the central board.");
+    sleepUntilNextWake(CHUNKS_PER_DAY);
+  }
+
+  bool service = held || timerWake;
+  AlarmPacket packet = makePacket(service ? MSG_STATUS : MSG_ALARM_START, millivolts);
+  bool heard = announce(centralMac, &packet);
+  Serial.println(heard ? "Central board heard this button." : "No reply from the central board.");
+
+  if (service) {
+    esp_now_deinit();
+    tryFirmwareUpdate();
+  }
+  sleepUntilNextWake(CHUNKS_PER_DAY);
+}
+
+/*
+ * The button's work finishes in setup. Loop is empty because the board
+ * is asleep until the next press or the next daily wake.
+ */
+void loop() {}

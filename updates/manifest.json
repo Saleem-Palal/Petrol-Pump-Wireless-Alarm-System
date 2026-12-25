@@ -1,0 +1,19 @@
+{
+  "app": {
+    "version": "1.1.0",
+    "apk": "https://github.com/placeholder/petrol-pump-alarm/releases/latest/download/app-release.apk"
+  },
+  "central": {
+    "version": "1.0.0",
+    "bin": "https://github.com/placeholder/petrol-pump-alarm/releases/latest/download/central_esp32.bin"
+  },
+  "speaker": {
+    "version": "1.0.0",
+    "bin": "https://github.com/placeholder/petrol-pump-alarm/releases/latest/download/speaker_esp32.bin"
+  },
+  "button": {
+    "version": "1.0.0",
+    "bin": "https://github.com/placeholder/petrol-pump-alarm/releases/latest/download/button_node.bin",
+    "bytes": 400000
+  }
+}

@@ -1,0 +1,85 @@
+import 'package:flutter/material.dart';
+import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:petrol_pump_alarm/features/station/data/horn_voice.dart';
+import 'package:petrol_pump_alarm/features/station/presentation/station_controller.dart';
+
+/// Hold to talk from this phone into both horns.
+class VoicePage extends ConsumerStatefulWidget {
+  const VoicePage({super.key});
+
+  @override
+  ConsumerState<VoicePage> createState() => _VoicePageState();
+}
+
+class _VoicePageState extends ConsumerState<VoicePage> {
+  final HornVoice _voice = HornVoice();
+  String? _error;
+
+  /// Opens the microphone. A refusal stays on the page as text.
+  Future<void> _start() async {
+    setState(() {
+      _error = null;
+    });
+    try {
+      await _voice.begin(ref.read(stationRepositoryProvider));
+    } catch (error) {
+      setState(() {
+        _error = error.toString();
+      });
+    }
+  }
+
+  /// Closes the microphone.
+  Future<void> _stop() async {
+    try {
+      await _voice.end(ref.read(stationRepositoryProvider));
+    } catch (error) {
+      setState(() {
+        _error = error.toString();
+      });
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final bool talking = ref.watch(stationTalkingProvider).valueOrNull ?? false;
+    final ColorScheme scheme = Theme.of(context).colorScheme;
+    final String? error = _error;
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: <Widget>[
+        Text(
+          'Hold the button to talk. Voice works on the station WiFi only.',
+          style: Theme.of(context).textTheme.bodyLarge,
+        ),
+        const SizedBox(height: 24),
+        GestureDetector(
+          onLongPressStart: (_) => _start(),
+          onLongPressEnd: (_) => _stop(),
+          child: Material(
+            color: talking ? scheme.errorContainer : scheme.primaryContainer,
+            borderRadius: BorderRadius.circular(28),
+            child: SizedBox(
+              height: 160,
+              child: Center(
+                child: Text(
+                  talking ? 'Talking' : 'Hold to talk',
+                  style: Theme.of(context).textTheme.headlineSmall?.copyWith(
+                    color: talking
+                        ? scheme.onErrorContainer
+                        : scheme.onPrimaryContainer,
+                  ),
+                ),
+              ),
+            ),
+          ),
+        ),
+        if (error != null)
+          Padding(
+            padding: const EdgeInsets.only(top: 16),
+            child: Text(error, style: TextStyle(color: scheme.error)),
+          ),
+      ],
+    );
+  }
+}
